@@ -130,7 +130,8 @@ const convOf = (app, chatId) => app.convByKey(`d:${chatId}`);
 // Владелец создаёт заведение по карточке → { rec, app, done (текст «Заведение создано»), invite }
 async function createByUrl(p, shop = importedShop) {
   an.respond = () => final(shop);
-  await says(p, OWNER, "/new https://yandex.ru/maps/-/abc");
+  // Бот панели отдельный — заведения создаются в нём
+  await says(p, OWNER, "/new https://yandex.ru/maps/-/abc", { source: p.sharedConsole ? "console" : "main" });
   await p.idle();
   const done = tg.sentTo(OWNER).filter((m) => /Заведение создано/.test(m.params.text)).at(-1);
   assert.ok(done, "владелец получил ссылки заведения");
@@ -398,7 +399,191 @@ test("отдельный бот панели (ADMIN_BOT_TOKEN): приглаше
   const reply = tg.of("sendMessage", (q) => q.chat_id === 700).at(-1);
   assert.equal(reply.token, "admin-token");
   assert.match(reply.params.text, /Сейчас вы не ведёте диалог/, "бот панели ответил как панель его заведения");
-  assert.equal(p.userVenue(700), "v2");
+  assert.equal(p.state.users[700].admin, "v2");
+  assert.equal(p.userVenue(700), "v1", "панель не сбила, кому он пишет как клиент");
+});
+
+// Бот панели, подключённый из Telegram (не ADMIN_BOT_TOKEN)
+const PANEL_TOKEN = "555000:PANELtokenAAAAAAAAAAAAAAAAAAAAAA";
+const PANEL_ME = { id: 555000, is_bot: true, first_name: "Test (admin)", username: "test_panel_bot" };
+const lastFrom = (id, token) => tg.of("sendMessage", (q) => q.chat_id === id).filter((c) => !token || c.token === token).at(-1)?.params.text || "";
+
+test("бот панели из Telegram: владелец присылает токен — панель, заведения и приглашения переезжают туда, в общем боте все клиенты", async () => {
+  const p = await makePlatform();
+  tg.bots[PANEL_TOKEN] = PANEL_ME;
+  const { app, invite: before } = await createByUrl(p);
+  assert.match(before, /^https:\/\/t\.me\/test_bot\?start=adm_/, "пока бота панели нет — приглашение в общий бот");
+  await join(p, before, 700);
+  assert.ok(p.state.commands["1:700"], "у мастера в общем боте — меню панели");
+
+  await press(p, OWNER, "P:panel");
+  assert.match(lastShown(OWNER).text, /🛠 <b>Бот панели<\/b>\n\nСейчас и клиентов, и мастеров обслуживает один бот — @test_bot\./);
+  await press(p, OWNER, "P:ptok");
+  assert.match(lastTo(OWNER), /Пришлите токен бота для панели[^\n]*«Test \(admin\)»/);
+  const tokenMsg = await says(p, OWNER, PANEL_TOKEN);
+  await p.idle();
+  assert.ok(tg.of("deleteMessage", (q) => q.message_id === tokenMsg).length, "сообщение с токеном удалено");
+  assert.match(lastTo(OWNER), /^✅ Бот панели @test_panel_bot подключён\.\n\nТеперь в @test_bot все — клиенты, и вы тоже/);
+  assert.deepEqual([p.state.panelBot.username, app.separateConsole], ["test_panel_bot", true]);
+  assert.ok(tg.of("setMyDescription").some((c) => c.token === PANEL_TOKEN), "у бота панели — описание");
+  // Мастеру — что панель переехала: из общего бота, в боте панели он ещё не нажимал «Старт»
+  const moved = tg.of("sendMessage", (q) => q.chat_id === 700 && /Панель мастера теперь в отдельном боте @test_panel_bot/.test(q.text));
+  assert.deepEqual(moved.map((c) => c.token), ["main-token"]);
+  // Меню панели в общем боте убрано, новые приглашения — в бот панели
+  assert.ok(tg.of("deleteMyCommands", (q) => q.scope?.chat_id === 700).some((c) => c.token === "main-token"));
+  assert.equal(p.state.commands["1:700"], undefined);
+  assert.match(p.adminInvite(app.venueId, OWNER), /^https:\/\/t\.me\/test_panel_bot\?start=adm_/);
+
+  // В общем боте владелец — клиент: экраны владельца и старые кнопки ведут в бот панели
+  await says(p, OWNER, "/venues");
+  assert.match(lastTo(OWNER), /^🛠 Панель мастера — в @test_panel_bot: переписки, записи, настройки и заведения\.\nЗдесь, в @test_bot, вы как клиент\./);
+  await press(p, OWNER, "P:list");
+  assert.match(tg.of("answerCallbackQuery").at(-1).params.text, /Заведения — в боте панели @test_panel_bot/);
+  // Ввод, которого ждёт экран владельца, — только из бота панели: сообщение точке как клиент не стало заведением
+  await press(p, OWNER, "P:new", { source: "console" });
+  assert.match(lastFrom(OWNER, PANEL_TOKEN), /Новое заведение/);
+  await says(p, OWNER, `/start ${p.state.venues[app.venueId].slug}`);
+  await p.idle();
+  an.respond = () => confident("Здравствуйте! Да, можно — на какое время?");
+  await says(p, OWNER, "Здравствуйте, можно записаться на завтра к мастеру Руслану?");
+  await p.idle();
+  assert.equal(p.venueList().length, 2, "новое заведение не создано");
+  assert.equal(lastFrom(OWNER, "main-token"), "Здравствуйте! Да, можно — на какое время?");
+  assert.ok(convOf(app, OWNER), "владелец пишет точке как клиент");
+  // А ссылка на карточку в боте панели — по-прежнему новое заведение: ожидание ввода никуда не делось
+  assert.equal(p.mode(OWNER), "await_venue");
+});
+
+test("один человек — клиент и администратор своей точки: пишет в общий бот, карточка — в бот панели, его ответ — ему как клиенту", async () => {
+  const p = await makePlatform({ adminBot: true });
+  const { app, invite, done } = await createByUrl(p);
+  assert.match(done.text, /сразу увидит данные своей точки в боте панели @test_admin_bot\./);
+  assert.match(done.text, /Обе роли можно проверить и самому: по ссылке для клиентов в @test_bot вы — клиент/);
+  const slug = p.state.venues[app.venueId].slug;
+
+  // Демо будущему владельцу: сначала — что получат его клиенты
+  await says(p, 700, `/start ${slug}`, { name: "Руслан" });
+  await p.idle();
+  assert.match(lastFrom(700, "main-token"), /Барбершоп Тест/);
+  // Потом — как это выглядит для него: панель в боте панели, с подсказкой, как посмотреть на бота глазами клиента
+  await says(p, 700, `/start ${invite.split("start=")[1]}`, { source: "console", name: "Руслан" });
+  await p.idle();
+  assert.equal(app.role(700), "admin");
+  assert.match(lastFrom(700, "admin-token"), new RegExp(`👀 <b>Как это видят клиенты:</b> откройте https://t\\.me/test_bot\\?start=${slug} и напишите как клиент`));
+
+  // Пишет своей точке как клиент — бот зовёт мастера, карточка приходит ему же, в бот панели
+  an.respond = () => needsMaster();
+  await says(p, 700, "Сделаете скидку 20%?");
+  await p.idle();
+  const conv = convOf(app, 700);
+  assert.ok(conv, "в общем боте он клиент своей точки");
+  assert.equal(lastFrom(700, "main-token"), "Уточню и скоро отвечу");
+  assert.ok(tg.of("sendMessage", (q) => q.chat_id === 700 && /Нужен ответ мастера/.test(q.text)).every((c) => c.token === "admin-token"));
+  // Отвечает реплаем на карточку в боте панели — ответ приходит ему как клиенту, в общий бот
+  await says(p, 700, "Для вас — 10%", { source: "console", reply_to_message: { message_id: refTo(app, 700, conv) } });
+  await p.idle();
+  assert.equal(lastFrom(700, "main-token"), "Для вас — 10%");
+
+  // В общем боте команды панели — подсказка, а не вопрос клиента для ИИ
+  const asked = an.requests.length;
+  await says(p, 700, "/panel");
+  await p.idle();
+  assert.match(lastFrom(700, "main-token"), /^🛠 Панель мастера — в @test_admin_bot: переписки, записи и настройки точки/);
+  assert.equal(an.requests.length, asked);
+});
+
+test("бот панели: старые уведомления общего бота — не ответ клиенту, пока панель в боте панели; отключили — снова отвечают", async () => {
+  const p = await makePlatform();
+  tg.bots[PANEL_TOKEN] = PANEL_ME;
+  const { app, invite } = await createByUrl(p);
+  await join(p, invite, 700);
+  await says(p, 501, `/start ${p.state.venues[app.venueId].slug}`);
+  an.respond = () => needsMaster();
+  await says(p, 501, "Скидку дадите?");
+  await p.idle();
+  const conv = convOf(app, 501);
+  const oldCard = refTo(app, 700, conv);
+
+  await p.attachPanelBot(PANEL_TOKEN, { creatorId: OWNER });
+  assert.deepEqual(app.state.consoleRefs, {}, "номера сообщений общего бота отложены: в боте панели у сообщений свои номера");
+  // Реплай в общем боте на карточку, пришедшую до переезда, — подсказка, клиенту ничего не уходит, ИИ не зовём
+  const asked = an.requests.length;
+  await says(p, 700, "Дадим 5%", { reply_to_message: { message_id: oldCard } });
+  await p.idle();
+  assert.match(lastFrom(700, "main-token"), /^Ответить клиенту можно из бота панели @test_panel_bot/);
+  assert.equal(tg.of("sendMessage", (q) => q.chat_id === 501 && /5%/.test(q.text)).length, 0);
+  assert.equal(an.requests.length, asked);
+
+  // Вернули панель в общий бот — прежние уведомления снова ответ клиенту
+  await p.detachPanelBot();
+  assert.equal(app.separateConsole, false);
+  assert.equal(app.state.consoleRefs[`700:${oldCard}`], conv.id);
+  assert.match(lastFrom(700, PANEL_TOKEN), /Панель мастера снова в @test_bot/);
+  await says(p, 700, "Дадим 5%", { reply_to_message: { message_id: oldCard } });
+  await p.idle();
+  assert.equal(lastFrom(501, "main-token"), "Дадим 5%");
+  assert.match(p.adminInvite(app.venueId, OWNER), /^https:\/\/t\.me\/test_bot\?start=adm_/);
+});
+
+test("бот панели после перезапуска подключается сам; токен отозвали — бот работает без него, владелец видит почему", async () => {
+  const dir = tmpDir();
+  let p = await makePlatform({ dir });
+  tg.bots[PANEL_TOKEN] = PANEL_ME;
+  await p.attachPanelBot(PANEL_TOKEN, { creatorId: OWNER });
+  await p.stop(1000);
+
+  p = await makePlatform({ dir, keep: true });
+  assert.equal(p.sharedConsoleMe.username, "test_panel_bot");
+  assert.equal(p.apps.get("v1").separateConsole, true);
+  await p.stop(1000);
+
+  tg.fail = (method, params, token) => (token === PANEL_TOKEN && method === "getMe" ? { code: 401, description: "Unauthorized" } : null);
+  p = await makePlatform({ dir, keep: true });
+  assert.ok(!p.sharedConsole);
+  assert.equal(p.apps.get("v1").separateConsole, false, "панель — снова в общем боте");
+  await press(p, OWNER, "P:panel");
+  assert.match(lastShown(OWNER).text, /⚠️ Бот панели @test_panel_bot недоступен: [^\n]*Unauthorized\. Пока панель мастера — в @test_bot\./);
+  assert.ok(buttons(lastShown(OWNER)).some((b) => b.callback_data === "P:unpanel"));
+  tg.fail = null;
+});
+
+test("бот панели одной кнопкой (Managed Bots): Telegram создаёт бота с подставленным именем, он сам становится ботом панели", async () => {
+  tg.reset();
+  tg.canManageBots = true;
+  const p = await makePlatform({ keep: true });
+  an.reset();
+  await press(p, OWNER, "P:panel");
+  const create = buttons(lastShown(OWNER)).find((b) => b.url?.includes("/newbot/"));
+  assert.equal(create.url, `https://t.me/newbot/test_bot/test_admin_bot?name=${encodeURIComponent("Test (admin)")}`);
+
+  const token = "5550009:MANAGEDpanelAAAAAAAAAAAAAAAAAAAA";
+  tg.managedTokens[5550009] = token;
+  tg.bots[token] = { id: 5550009, is_bot: true, first_name: "Test (admin)", username: "test_admin_bot" };
+  await p.handleShared({ update_id: ++upd, managed_bot: { user: user(OWNER), bot: { id: 5550009, is_bot: true, first_name: "Test (admin)", username: "test_admin_bot" } } });
+  await p.idle();
+  assert.deepEqual([p.state.panelBot.username, p.state.panelBot.managed], ["test_admin_bot", true]);
+  assert.match(lastFrom(OWNER, "main-token"), /^✅ Бот панели @test_admin_bot подключён/);
+  // Бот панели — не бот заведения: подключить его к заведению нельзя
+  await assert.rejects(p.attachBot("v1", token), /бота панели/);
+});
+
+test("бот панели с сервера: node bot/cli.js panelbot — какой сейчас, подключить по токену, отключить", async () => {
+  const p = await makePlatform();
+  tg.bots[PANEL_TOKEN] = PANEL_ME;
+  const socket = path.join(p.dir, "control.sock");
+  const server = startControl(p, socket, { log: quiet });
+  try {
+    let r = await cli(["panelbot"], { socket });
+    assert.match(r.stdout, /Бота панели нет: панель мастера в @test_bot/);
+    r = await cli(["panelbot", "-"], { socket, stdin: `${PANEL_TOKEN}\n` });
+    assert.match(r.stdout, /Бот панели — @test_panel_bot: в @test_bot теперь все клиенты/);
+    assert.equal(p.apps.get("v1").separateConsole, true);
+    r = await cli(["panelbot", "off"], { socket });
+    assert.match(r.stdout, /Бот панели @test_panel_bot отключён/);
+    assert.equal(p.apps.get("v1").separateConsole, false);
+  } finally {
+    server.close();
+  }
 });
 
 test("владелец не тратит ссылку администратора, если открыл её сам", async () => {

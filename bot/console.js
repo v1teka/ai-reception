@@ -186,8 +186,9 @@ const methods = {
       const when = p.date === today ? fmtTime(p.minutes) : `${fmtDate(p.date)} ${fmtTime(p.minutes)}`;
       lines.push(`${icons[m.role] || "•"} <i>${when}</i> ${esc(truncate(this.panelText(m), 400))}${m.media ? " 📎" : ""}`);
     }
-    const own = this.isOwnChat(c, adminId);
+    const own = this.blockOwnChat(c, adminId);
     if (own) lines.push("", "<i>Это ваш собственный чат с ботом (проверка в роли клиента).</i>");
+    else if (this.isOwnChat(c, adminId)) lines.push("", `<i>Это вы пишете точке как клиент: ответ мастера придёт вам в @${esc(this.me.username)}.</i>`);
     const kb = [];
     if (c.status === "bot" && !own) kb.push([btn("✋ Перехватить", `c:take:${c.id}`)]);
     if (c.status === "waiting") {
@@ -677,9 +678,14 @@ const methods = {
       // Администратор точки знает её лучше всех: что бот просит проверить — сразу ему
       const checks = reviewShop(this.shop);
       const review = checks.length ? `\n\n⚠️ <b>Обратите внимание</b>\n${checkLines(checks).join("\n")}` : "";
+      // Панель в отдельном боте: в клиентском он, как и все, — клиент и может посмотреть на бота глазами клиентов
+      const client = this.platform?.clientLinkOf(this) || `https://t.me/${this.me.username}`;
+      const look = this.separateConsole
+        ? `\n\n👀 <b>Как это видят клиенты:</b> откройте ${esc(client)} и напишите как клиент. Ответит бот, а если он позовёт мастера — карточка придёт сюда, и ответить можно отсюда.`
+        : "";
       return this.sendHtml(
         user.id,
-        `Добро пожаловать, ${esc(user.first_name || "мастер")}! 💈\n\nЯ онлайн-администратор <b>${esc(this.shop.name)}</b>: отвечаю клиентам 24/7, показываю свободное время и записываю. Если я не уверен или что-то сломалось — сразу зову вас.\n\n<b>Данные вашей точки уже загружены:</b>\n${renderSummary(this.shop)}${review}\n\nПроверьте их: если что-то не так, откройте «Настройки точки» и напишите, что поправить, — словами или фото прайса.`,
+        `Добро пожаловать, ${esc(user.first_name || "мастер")}! 💈\n\nЯ онлайн-администратор <b>${esc(this.shop.name)}</b>: отвечаю клиентам 24/7, показываю свободное время и записываю. Если я не уверен или что-то сломалось — сразу зову вас.\n\n<b>Данные вашей точки уже загружены:</b>\n${renderSummary(this.shop)}${review}\n\nПроверьте их: если что-то не так, откройте «Настройки точки» и напишите, что поправить, — словами или фото прайса.${look}`,
         { reply_markup: { inline_keyboard: [[btn("⚙️ Настройки точки", "m:settings"), btn("💈 Меню", "m:panel")]] } }
       );
     }
@@ -805,7 +811,7 @@ const methods = {
 
     const target = replyTo || dialog;
     if (target) {
-      if (this.isOwnChat(target, uid)) {
+      if (this.blockOwnChat(target, uid)) {
         await api.sendMessage(uid, "Это ваш собственный чат с ботом — в него нельзя писать как мастер. Проверьте с другого аккаунта или подключите отдельного бота для панели.");
         return true;
       }
@@ -878,11 +884,11 @@ const methods = {
           await answer();
           return this.showChat(uid, conv.id, cq);
         case "take":
-          if (this.isOwnChat(conv, uid)) return answer("Это ваш собственный чат с ботом — перехватить его нельзя", true);
+          if (this.blockOwnChat(conv, uid)) return answer("Это ваш собственный чат с ботом — перехватить его нельзя", true);
           await answer("Диалог ваш");
           return this.takeover(conv, uid);
         case "write":
-          if (this.isOwnChat(conv, uid)) return answer("Это ваш собственный чат с ботом — писать в него как мастер нельзя", true);
+          if (this.blockOwnChat(conv, uid)) return answer("Это ваш собственный чат с ботом — писать в него как мастер нельзя", true);
           await answer("Пишите — сообщения уйдут этому клиенту");
           // Кнопка могла остаться в старом сообщении, а диалог с тех пор вернули боту: берём его
           // заново, иначе «Вы ведёте диалог, бот молчит» было бы неправдой
