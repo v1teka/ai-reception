@@ -10,7 +10,7 @@ const { checkLines } = require("./review");
 const { plain } = require("./util");
 
 const MAX_REQUEST = 1024 * 1024;
-const TOKEN_ARG = new Set(["bot", "pool"]); // в этих командах есть токен — в лог только название команды
+const TOKEN_ARG = new Set(["bot", "pool", "panelbot"]); // в этих командах есть токен — в лог только название команды
 
 function venueLines(p, d) {
   const lines = [`${d.id} · ${d.name}${d.default ? " · основное" : ""}`];
@@ -112,7 +112,7 @@ const COMMANDS = {
     const r = await p.addAdmin(rec.id, userId, { name: name.join(" ") });
     return {
       result: { venue: rec.id, admin: Number(userId), told: r.told },
-      text: `${userId} — администратор ${p.venueName(rec.id)}.${r.told ? " Бот написал ему об этом." : " Написать ему бот не смог: пусть откроет бота и пришлёт /panel."}`,
+      text: `${userId} — администратор ${p.venueName(rec.id)}.${r.told ? " Бот написал ему об этом." : ` Написать ему бот не смог: пусть откроет @${p.apps.get(rec.id).consoleMe.username} и пришлёт /panel.`}`,
     };
   },
 
@@ -195,6 +195,28 @@ const COMMANDS = {
     return {
       result: { venue: rec.id, link },
       text: `Откройте ссылку в Telegram с аккаунта владельца и нажмите «Создать» — бот подключится к ${p.venueName(rec.id)} сам (ссылка для одного бота, сутки):\n${link}`,
+    };
+  },
+
+  // panelbot — бот панели: какой сейчас; panelbot <токен> — подключить; panelbot off — отключить (панель вернётся в общий бот)
+  async panelbot(p, [arg]) {
+    if (!arg) {
+      const info = p.panelInfo();
+      const text = info.connected
+        ? `Бот панели: @${info.username}${info.env ? " (ADMIN_BOT_TOKEN)" : ""}. Клиенты пишут в @${p.sharedMe.username}.`
+        : info.error
+          ? `Бот панели @${info.username} недоступен: ${info.error}. Панель мастера пока в @${p.sharedMe.username}.`
+          : `Бота панели нет: панель мастера в @${p.sharedMe.username}, там же, где клиенты.`;
+      return { result: info, text };
+    }
+    if (arg === "off") {
+      const pb = await p.detachPanelBot();
+      return { result: { detached: pb?.username || null }, text: pb ? `Бот панели @${pb.username} отключён: панель мастера снова в @${p.sharedMe.username}.` : "Бота панели и так нет." };
+    }
+    const me = await p.attachPanelBot(arg);
+    return {
+      result: { username: me.username },
+      text: `Бот панели — @${me.username}: в @${p.sharedMe.username} теперь все клиенты, а панель мастера и заведения — в @${me.username}. Мастерам точек бот написал об этом.`,
     };
   },
 

@@ -386,6 +386,12 @@ class App {
     return conv.kind === "direct" && Number(conv.chatId) === Number(adminId);
   }
 
+  // Мастер пишет своей же точке как клиент. В одном боте ответить себе как мастер нельзя: панель и переписка — один
+  // и тот же чат. С отдельным ботом панели можно: так и проверяют обе роли — пишут точке и отвечают себе из панели
+  blockOwnChat(conv, adminId) {
+    return !this.separateConsole && this.isOwnChat(conv, adminId);
+  }
+
   // Что прислал клиент: текст или то, что бот разобрать не может
   messageContent(msg) {
     const caption = msg.caption ? ` ${msg.caption}` : "";

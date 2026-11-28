@@ -35,6 +35,11 @@ const HELP = `Управление ботом с сервера. Бот долж
   pool add <токен | ->                   положить бота в запас
   pool use <заведение> [@бот]            подключить заведению бота из запаса
 
+Бот панели — клиенты в общем боте, панель мастеров и заведения в отдельном
+  panelbot                               какой бот панели сейчас
+  panelbot <токен | ->                   подключить бота от @BotFather («-» — токен со стандартного ввода)
+  panelbot off                           отключить: панель вернётся в общий бот
+
 Без запущенного бота
   check <файл.json>                      проверить файл заведения для папки venues/
 
@@ -140,7 +145,7 @@ async function runCli(argv, { env = process.env, stdout = process.stdout, stderr
     delete send.opts.json;
     delete send.opts.socket;
     // Токен — лучше со стандартного ввода: так он не остаётся в истории команд
-    const tokenAt = cmd === "bot" ? 1 : cmd === "pool" && args[0] === "add" ? 1 : -1;
+    const tokenAt = cmd === "bot" ? 1 : cmd === "pool" && args[0] === "add" ? 1 : cmd === "panelbot" ? 0 : -1;
     if (tokenAt >= 0 && args[tokenAt] === "-") args[tokenAt] = (await readAll(stdin)).trim();
     // add <файл.json | -> — данные заведения уходят боту целиком
     if (cmd === "add" && args[0] && !/^https?:\/\//i.test(args[0])) {

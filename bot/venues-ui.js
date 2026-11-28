@@ -81,6 +81,25 @@ const methods = {
       ]);
       return true;
     }
+    if (mode === "panel-token") {
+      const token = (text.match(TOKEN_RE) || [])[0];
+      if (!token) {
+        await this.sendHtml(api, uid, "Это не похоже на токен бота. Его выдаёт @BotFather, вида <code>123456789:AA…</code>", [[this.btn("❌ Отмена", "cancel")]]);
+        return true;
+      }
+      // Токен — ключ от бота: в переписке его не оставляем
+      api.call("deleteMessage", { chat_id: uid, message_id: msg.message_id }).catch(() => {});
+      this.setMode(uid, null);
+      this.run(async () => {
+        try {
+          const me = await this.attachPanelBot(token, { creatorId: uid });
+          await this.sendHtml(api, uid, this.panelAttachedText(me), [[{ text: `Открыть @${me.username}`, url: `https://t.me/${me.username}?start=panel` }]]);
+        } catch (e) {
+          await this.sendHtml(api, uid, `⚠️ Бот панели не подключён: ${esc(e.message)}`, [[this.btn("🛠 Бот панели", "panel")]]);
+        }
+      });
+      return true;
+    }
     if (mode.startsWith("token:")) {
       const venueId = mode.slice(6);
       const token = (text.match(TOKEN_RE) || [])[0];
@@ -127,7 +146,7 @@ const methods = {
         [[this.btn("📝 Создать пустое", "empty"), this.btn("🔁 Другая ссылка", "new")]]
       );
     }
-    this.enter(uid, r.rec.id);
+    this.enter(uid, r.rec.id, { panel: true });
     return this.sendCreated(uid, r.rec, r.app, { checks: r.checks, api });
   },
 
@@ -135,7 +154,7 @@ const methods = {
   // forward — сообщение, с которого он уже начал (скриншоты, описание): его сразу разбирает настройка.
   async createEmpty(uid, api, { forward = null } = {}) {
     const { rec, app } = await this.createVenue({ shop: emptyShop(), by: uid });
-    this.enter(uid, rec.id);
+    this.enter(uid, rec.id, { panel: true });
     app.startSetup(app.admin(uid), "await_edit", { freshBase: true, pending: null });
     if (forward) return app.handleUpdate(forward.u, forward.source);
     return app.sendHtml(
@@ -158,10 +177,18 @@ const methods = {
       esc(this.clientLink(rec)),
       ""
     );
+    // Бот панели отдельный: администратор попадёт в него, а в общем боте он, как и все, — клиент
+    const panel = this.sharedConsole && this.isShared(app) ? this.sharedConsoleMe.username : null;
     lines.push(
-      "👤 <b>Ссылка для администратора</b> — одноразовая, действует 7 дней. Перешлите её представителю заведения: по ней он станет администратором и сразу увидит данные своей точки.",
+      `👤 <b>Ссылка для администратора</b> — одноразовая, действует 7 дней. Перешлите её представителю заведения: по ней он станет администратором и сразу увидит данные своей точки${panel ? ` в боте панели @${esc(panel)}` : ""}.`,
       esc(invite)
     );
+    if (panel) {
+      lines.push(
+        "",
+        `<i>Обе роли можно проверить и самому: по ссылке для клиентов в @${esc(this.sharedMe.username)} вы — клиент, а карточки «нужен мастер» приходят в @${esc(panel)}, пока у заведения нет своего администратора.</i>`
+      );
+    }
     return lines.join("\n");
   },
 
@@ -198,8 +225,10 @@ const methods = {
     }
     if (list.length > 40) lines.push(`…и ещё ${list.length - 40}: полный список — node bot/cli.js list на сервере`);
     lines.push("", "<i>Новое заведение — кнопка ниже или команда /new со ссылкой на карточку в Яндекс.Картах или 2ГИС.</i>");
+    if (this.sharedConsole) lines.push(`<i>Клиенты пишут в @${esc(this.sharedMe.username)}, панель мастера — здесь, в @${esc(this.sharedConsoleMe.username)}.</i>`);
     const kb = list.slice(0, 40).map((rec) => [this.btn(`${rec.id === cur ? "▶️ " : ""}${truncate(this.venueName(rec.id), 40)}`, `v:${rec.id}`)]);
     kb.push([this.btn("➕ Новое заведение", "new")]);
+    kb.push([this.btn("🛠 Бот панели", "panel")]);
     return this.ownerShow(api, uid, lines.join("\n"), kb, cq);
   },
 
@@ -280,6 +309,35 @@ const methods = {
     return this.ownerShow(api, uid, lines.join("\n"), kb, cq);
   },
 
+  // Бот панели: панель мастера и экраны владельца — в отдельном боте, а в общем боте все клиенты
+  async showPanelBot(uid, api, cq) {
+    const info = this.panelInfo();
+    const client = esc(this.sharedMe.username);
+    const lines = ["🛠 <b>Бот панели</b>", ""];
+    if (info.connected) lines.push(`Панель мастера — в @${esc(info.username)}${info.env ? " (задан на сервере: ADMIN_BOT_TOKEN)" : ""}, клиенты пишут в @${client}.`);
+    else if (info.error) lines.push(`⚠️ Бот панели @${esc(info.username || "?")} недоступен: ${esc(info.error)}. Пока панель мастера — в @${client}.`);
+    else lines.push(`Сейчас и клиентов, и мастеров обслуживает один бот — @${client}.`);
+    lines.push(
+      "",
+      `С отдельным ботом панели в @${client} все становятся клиентами — и вы, и администраторы точек, — а переписки, записи, настройки и заведения переезжают в бот панели. Так любой может проверить обе роли сразу: написать точке как клиент и ответить себе из панели.`,
+      "",
+      "<i>Для демо будущему владельцу точки: сначала ссылка для клиентов — что получат его клиенты, потом ссылка администратора — как это выглядит для него.</i>"
+    );
+    const kb = [];
+    if (!info.env) {
+      if (!info.connected && this.canManageBots()) {
+        lines.push("", `«Создать бота» откроет в Telegram экран создания бота — имя «${esc(this.panelBotName())}» уже подставлено. Бот подключится сам.`);
+        kb.push([{ text: "🆕 Создать бота в Telegram", url: this.managedPanelLink(uid) }]);
+      } else if (!info.connected) {
+        lines.push("", `Бот создаётся в @BotFather: /newbot, имя — например, «${esc(this.panelBotName())}». Потом пришлите сюда его токен.`);
+      }
+      kb.push([this.btn(info.connected ? "🔑 Другой бот по токену" : "🔑 Прислать токен от @BotFather", "ptok")]);
+      if (this.state.panelBot) kb.push([this.btn("↩️ Отключить бота панели", "unpanel")]);
+    }
+    kb.push([this.btn("◀️ Заведения", "list")]);
+    return this.ownerShow(api, uid, lines.join("\n"), kb, cq);
+  },
+
   // ---------- кнопки владельца ----------
 
   async onOwnerCallback(cq, data, source) {
@@ -287,6 +345,11 @@ const methods = {
     const api = this.uiApi(source);
     const answer = (text, alert = false) => api.call("answerCallbackQuery", { callback_query_id: cq.id, ...(text ? { text, show_alert: alert } : {}) }).catch(() => {});
     if (!this.isOwner(uid)) return answer("Нет доступа");
+    // Кнопка со старого экрана в общем боте, а заведения теперь в боте панели — туда
+    if (this.sharedConsole && source === "main") {
+      await answer(`Заведения — в боте панели @${this.sharedConsoleMe.username}`, true);
+      return this.sayPanelMoved(uid);
+    }
     const [act, id, arg] = data.split(":");
     const rec = id ? this.state.venues[id] : null;
     if (id && !rec && act !== "list") {
@@ -321,7 +384,7 @@ const methods = {
             [{ text: `Открыть @${rec.bot.username}`, url: `https://t.me/${rec.bot.username}?start=panel` }],
           ]);
         }
-        this.enter(uid, id);
+        this.enter(uid, id, { panel: true });
         return app.showPanel(uid);
       }
       case "inv": {
@@ -392,6 +455,36 @@ const methods = {
         await answer("Готово");
         await this.detachBot(id);
         return this.showVenue(uid, id, api, cq);
+      case "panel":
+        await answer();
+        return this.showPanelBot(uid, api, cq);
+      case "ptok":
+        await answer();
+        this.setMode(uid, "panel-token");
+        return this.sendHtml(
+          api,
+          uid,
+          `🔑 Пришлите токен бота для панели. Создать бота и получить токен — в @BotFather: /newbot, имя — например, «${esc(this.panelBotName())}». Сообщение с токеном я сразу удалю из переписки.`,
+          [[this.btn("❌ Отмена", "cancel")]]
+        );
+      case "unpanel":
+        await answer();
+        return this.ownerShow(
+          api,
+          uid,
+          `Отключить бота панели @${esc(this.state.panelBot?.username || "")}? Панель мастера и заведения вернутся в @${esc(this.sharedMe.username)} — туда, где клиенты, — а мастерам точек я напишу об этом.`,
+          [[this.btn("Да, отключить", "unpanel2"), this.btn("Нет", "panel")]],
+          cq
+        );
+      case "unpanel2":
+        try {
+          await this.detachPanelBot();
+          await answer("Отключён");
+        } catch (e) {
+          await answer(e.message, true);
+          return this.showPanelBot(uid, api, cq);
+        }
+        return this.ownerShow(api, uid, `↩️ Бот панели отключён: панель мастера и заведения снова в @${esc(this.sharedMe.username)}.`, [[{ text: `Открыть @${this.sharedMe.username}`, url: `https://t.me/${this.sharedMe.username}?start=venues` }]], cq);
       case "def":
         this.setDefault(id);
         await answer("Теперь это основное заведение");
