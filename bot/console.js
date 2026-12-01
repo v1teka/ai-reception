@@ -168,7 +168,11 @@ const methods = {
     const st = STATUS[c.status];
     const lines = [
       `${this.venueLabel(adminId)}${st.icon} <b>${esc(c.client.name || "Клиент")}</b>${c.client.username ? ` @${esc(c.client.username)}` : ""} · ${st.text}`,
-      c.kind === "business" ? "📱 Пишет вам в Telegram (через Business)" : "🤖 Пишет боту",
+      c.kind === "business"
+        ? "📱 Пишет вам в Telegram (через Business)"
+        : c.kind === "avito"
+          ? `🟢 Пишет вам на Авито${c.avitoItem?.title ? ` по объявлению «${esc(truncate(c.avitoItem.title, 100))}»${c.avitoItem.price ? `, ${esc(c.avitoItem.price)}` : ""}` : ""}`
+          : "🤖 Пишет боту",
     ];
     if (c.phone) lines.push(`📞 ${esc(c.phone)}`);
     if (c.status === "waiting" && c.handoff) {
@@ -228,7 +232,9 @@ const methods = {
       lines.push(
         conv.kind === "business"
           ? "Пишите сюда — я отправлю клиенту от вашего имени. Можно отвечать и прямо из своего Telegram."
-          : "Пишите сюда — я передам клиенту.",
+          : conv.kind === "avito"
+            ? "Пишите сюда — я отправлю клиенту на Авито от вашего имени. Можно отвечать и прямо в приложении Авито."
+            : "Пишите сюда — я передам клиенту.",
         "Чтобы ответить в другой чат, ответьте реплаем на его сообщение."
       );
       // Настройка точки осталась открытой: поправка к ней теперь ушла бы клиенту
@@ -1006,7 +1012,8 @@ const methods = {
           return;
         }
         case "retry":
-          if (conv.status === "admin" && conv.handledBy !== uid) return answer("Этот диалог ведёт другой мастер", true);
+          // handledBy нет — ответили прямо в приложении Авито: кто именно, неизвестно, вернуть может любой
+          if (conv.status === "admin" && conv.handledBy != null && conv.handledBy !== uid) return answer("Этот диалог ведёт другой мастер", true);
           if (this.busy.has(conv.id)) return answer(BOT_BUSY); // как и «Вернуть боту»: бот ещё занят этим диалогом
           // Возврат — сразу за проверкой, без ожидания между ними (см. «Вернуть боту»). Что бот уже отправлял
           // клиенту и не смог, возвращается ему вместе с диалогом (resume): клиент с тех пор молчал — уйдёт как

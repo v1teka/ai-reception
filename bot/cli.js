@@ -40,8 +40,16 @@ const HELP = `Управление ботом с сервера. Бот долж
   panelbot <токен | ->                   подключить бота от @BotFather («-» — токен со стандартного ввода)
   panelbot off                           отключить: панель вернётся в общий бот
 
+Авито — клиенты пишут заведению в мессенджере Авито, бот отвечает оттуда же
+  avito                                  у каких заведений подключён Авито
+  avito <заведение> <client_id> <client_secret | ->
+                                         подключить аккаунт Авито («-» — секрет со стандартного ввода)
+  avito <заведение> off                  отключить
+
 Без запущенного бота
   check <файл.json>                      проверить файл заведения для папки venues/
+  avito-check                            проверить ключ Авито из .env (AVITO_CLIENT_ID, AVITO_CLIENT_SECRET):
+                                         чей аккаунт, пускает ли Авито в мессенджер, сколько чатов
 
 Прочее
   status                                 боты, владельцы, сколько заведений
@@ -126,6 +134,33 @@ function check(file) {
   return { result: { slug, shop: seed.shop, checks: seed.checks, notes: seed.checks.map((c) => c.text) }, text: text.join("\n") };
 }
 
+// Ключ Авито из .env, не трогая бота: токен, чей аккаунт, доступ к мессенджеру. Тексты сообщений не печатаем
+async function avitoCheck(env) {
+  const { loadConfig } = require("./config");
+  const { AvitoApi } = require("./avito");
+  const cfg = loadConfig(env);
+  if (!cfg.avitoClientId || !cfg.avitoClientSecret) throw new Error("Нет AVITO_CLIENT_ID и AVITO_CLIENT_SECRET в .env или окружении");
+  const api = new AvitoApi({ clientId: cfg.avitoClientId, clientSecret: cfg.avitoClientSecret, base: cfg.avitoApiBase });
+  await api.token();
+  const me = await api.self();
+  const lines = [`Ключ работает: аккаунт ${me.name || "без имени"} (id ${me.id})${me.profile_url ? `, ${me.profile_url}` : ""}`];
+  let chats = [];
+  try {
+    chats = await api.chats({ limit: 100 });
+  } catch (e) {
+    lines.push(`Мессенджер: ${e.message}`);
+    return { result: { account: { id: me.id, name: me.name || "" }, messenger: false, error: e.message }, text: lines.join("\n") };
+  }
+  const items = new Set(chats.map((c) => (c.context?.type === "item" ? c.context.value?.title : null)).filter(Boolean));
+  const last = chats.reduce((x, c) => Math.max(x, c.last_message?.created || 0), 0);
+  lines.push(
+    `Мессенджер доступен: чатов ${chats.length}${chats.length === 100 ? "+" : ""}${items.size ? `, объявлений с чатами ${items.size}` : ""}${
+      last ? `, последнее сообщение ${new Date(last * 1000).toLocaleString("ru-RU", { timeZone: "Europe/Moscow" })} МСК` : ""
+    }`
+  );
+  return { result: { account: { id: me.id, name: me.name || "" }, messenger: true, chats: chats.length }, text: lines.join("\n") };
+}
+
 // → код выхода. Тесты зовут её напрямую, со своими env и потоками.
 async function runCli(argv, { env = process.env, stdout = process.stdout, stderr = process.stderr, stdin = process.stdin } = {}) {
   const { args, opts } = parseArgs(argv);
@@ -141,11 +176,12 @@ async function runCli(argv, { env = process.env, stdout = process.stdout, stderr
 
   try {
     if (cmd === "check") return done(check(args[0]));
+    if (cmd === "avito-check") return done(await avitoCheck(env));
     const send = { cmd, args, opts: { ...opts } };
     delete send.opts.json;
     delete send.opts.socket;
     // Токен — лучше со стандартного ввода: так он не остаётся в истории команд
-    const tokenAt = cmd === "bot" ? 1 : cmd === "pool" && args[0] === "add" ? 1 : cmd === "panelbot" ? 0 : -1;
+    const tokenAt = cmd === "bot" ? 1 : cmd === "pool" && args[0] === "add" ? 1 : cmd === "panelbot" ? 0 : cmd === "avito" ? 2 : -1;
     if (tokenAt >= 0 && args[tokenAt] === "-") args[tokenAt] = (await readAll(stdin)).trim();
     // add <файл.json | -> — данные заведения уходят боту целиком
     if (cmd === "add" && args[0] && !/^https?:\/\//i.test(args[0])) {

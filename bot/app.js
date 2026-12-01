@@ -1,5 +1,5 @@
 // Ядро бота: маршрутизация апдейтов, разговоры с клиентами, ответы ИИ,
-// передача мастеру, Telegram Business, напоминания. Панель мастера — в console.js.
+// передача мастеру, Telegram Business, Авито, напоминания. Панель мастера — в console.js.
 const { generateReply, unansweredTail, replyIndex } = require("./assistant");
 const { typingDuration, splitReply } = require("./typing");
 const { upcomingBookings, bookingLabel, minutesUntilStart } = require("./schedule");
@@ -72,6 +72,7 @@ class App {
     this.now = now;
     this.sleep = sleep;
     this.fetchImpl = fetchImpl;
+    this.avito = null; // подключение Авито (avito.js, AvitoLink): его подключает платформа
     this.timers = new Map(); // id разговора -> таймер «дождаться, пока клиент допишет»
     this.busy = new Set(); // разговоры, по которым сейчас думает ИИ
     this.rerun = new Set(); // разговоры, где клиент написал, пока проход заканчивался: после него — ещё проход
@@ -285,7 +286,7 @@ class App {
   }
 
   getConv(transport, user) {
-    const key = transport.kind === "direct" ? `d:${transport.chatId}` : `b:${transport.connId}:${transport.chatId}`;
+    const key = { direct: `d:${transport.chatId}`, avito: `a:${transport.chatId}` }[transport.kind] || `b:${transport.connId}:${transport.chatId}`;
     let c = this.convByKey(key);
     if (!c) {
       this.state.seq.conv = (this.state.seq.conv || 0) + 1;
@@ -418,7 +419,8 @@ class App {
 
   // ---------- клиент пишет ----------
 
-  async onClientMessage(msg, transport) {
+  // content — уже разобранное сообщение (Авито), иначе разбираем сообщение Telegram
+  async onClientMessage(msg, transport, content = this.messageContent(msg)) {
     const conv = this.getConv(transport, msg.from);
     const now = this.now();
     if (!conv.session || conv.session.closed || now - conv.updatedAt > 12 * HOUR) {
@@ -432,11 +434,11 @@ class App {
       return;
     }
 
-    const content = this.messageContent(msg);
     if (content.phone) conv.phone = content.phone;
     this.pushMessage(conv, { role: "client", text: content.text, mid: msg.message_id, needsHuman: content.needsHuman || null, ...(content.media ? { media: content.media } : {}) });
     conv.lastClientAt = now;
-    if (transport.kind === "business") conv.unread.push(msg.message_id);
+    // В Business и на Авито сообщение остаётся непрочитанным, пока бот не ответит (см. markRead)
+    if (transport.kind !== "direct") conv.unread.push(msg.message_id);
     this.save();
 
     if (conv.status === "admin") return this.run(() => this.forwardToHandler(conv, content.text, conv.messages.at(-1)));
@@ -697,12 +699,17 @@ class App {
   // В Telegram Business сообщение остаётся непрочитанным, пока мы сами не отметим его.
   // Отмечаем только то, на что отвечаем: сообщения клиента позже upTo (см. after в pushMessage)
   // остаются непрочитанными — на них ответит следующий круг или мастер.
+  // Авито отмечает прочитанным только весь чат: пока в нём есть сообщение без ответа, не отмечаем ничего.
   async markRead(conv, upTo = Infinity) {
-    if (conv.kind !== "business" || !conv.unread.length) return;
+    if (conv.kind === "direct" || !conv.unread?.length) return;
     const later = new Set(conv.messages.filter((m) => m.role === "client" && m.seq > upTo).map((m) => m.mid));
     const read = conv.unread.filter((id) => !later.has(id));
     if (!read.length) return;
     conv.unread = conv.unread.filter((id) => later.has(id));
+    if (conv.kind === "avito") {
+      if (conv.unread.length || !this.avito) return;
+      return this.avito.read(conv.chatId).catch((e) => this.log.warn("Авито, прочитать чат:", e.message));
+    }
     if (!this.conn(conv)?.rights?.can_read_messages) return;
     await this.api
       .call("readBusinessMessage", { business_connection_id: conv.connId, chat_id: conv.chatId, message_id: read[read.length - 1] })
@@ -714,9 +721,12 @@ class App {
     let left = ms;
     while (left > 0) {
       if (stopIf?.()) return false;
-      await this.api
-        .call("sendChatAction", { chat_id: conv.chatId, action: "typing", ...this.transportExtra(conv) })
-        .catch((e) => this.log.warn("sendChatAction:", e.message));
+      // На Авито статуса «печатает» в API нет — просто выдерживаем паузу: мгновенный ответ выдаёт бота
+      if (conv.kind !== "avito") {
+        await this.api
+          .call("sendChatAction", { chat_id: conv.chatId, action: "typing", ...this.transportExtra(conv) })
+          .catch((e) => this.log.warn("sendChatAction:", e.message));
+      }
       let chunk = Math.min(left, 4500); // статус живёт ~5 секунд
       left -= chunk;
       // Пока печатаем, несколько раз в секунду смотрим, не дописал ли клиент
@@ -731,7 +741,7 @@ class App {
   }
 
   async sendToClient(conv, text) {
-    const sent = await this.api.sendMessage(conv.chatId, truncate(text, 4096), this.transportExtra(conv));
+    const sent = conv.kind === "avito" ? await this.sendToAvito(conv, text) : await this.api.sendMessage(conv.chatId, truncate(text, 4096), this.transportExtra(conv));
     if (sent?.message_id) {
       conv.sentMids.push(sent.message_id);
       if (conv.sentMids.length > 50) conv.sentMids.splice(0, conv.sentMids.length - 50);
@@ -1018,7 +1028,9 @@ class App {
           adminId,
           conv.kind === "business"
             ? "В чат через Telegram Business передаю только текст. Вложение отправьте прямо из своего Telegram."
-            : "Из отдельного бота-панели передаю клиенту только текст."
+            : conv.kind === "avito"
+              ? "На Авито передаю клиенту только текст. Фото отправьте прямо из приложения Авито."
+              : "Из отдельного бота-панели передаю клиенту только текст."
         );
         return;
       }
@@ -1103,6 +1115,51 @@ class App {
     return this.showChat(adminId, conv.id);
   }
 
+  // ---------- Авито ----------
+
+  // Новое сообщение в чате Авито (его находит AvitoLink): входящее — от клиента, исходящее не от бота — мастер
+  // ответил сам из приложения Авито, и бот в этом чате замолкает, как в Telegram Business.
+  // m — сообщение API Авито, info — собеседник и объявление (avito.js, chatInfo).
+  async onAvitoMessage(chatId, m, info) {
+    const { avitoContent } = require("./avito");
+    const transport = { kind: "avito", chatId };
+    const content = avitoContent(m);
+    if (!content) return; // удалённое, служебное, чат-боты самого Авито
+    if (m.direction === "out") {
+      const conv = this.getConv(transport, null);
+      if (conv.sentMids.includes(m.id)) return;
+      this.avitoContext(conv, info);
+      this.pushMessage(conv, { role: "admin", text: content.text, mid: m.id });
+      conv.unread = [];
+      if (conv.status !== "admin") {
+        // Мастер ответил из приложения — сообщения из панели в этот чат не перенаправляем
+        await this.takeover(conv, null, { quiet: true, relay: false });
+        await this.notifyAdmins(
+          `✋ <b>${esc(conv.client.name)}</b>: на Авито ответили сами — бот в этом чате на паузе.`,
+          [[{ text: "🤖 Вернуть боту", callback_data: `c:bot:${conv.id}` }]],
+          conv.id
+        );
+      }
+      this.save();
+      return;
+    }
+    const conv = this.getConv(transport, null);
+    this.avitoContext(conv, info);
+    return this.onClientMessage({ message_id: m.id, from: null, text: content.text }, transport, content);
+  }
+
+  // Кто пишет и по какому объявлению — в переписку: это видят ИИ (assistant.js) и мастер
+  avitoContext(conv, info) {
+    if (info?.client?.name) conv.client = { id: info.client.id, name: info.client.name, username: "" };
+    if (info?.item) conv.avitoItem = info.item;
+  }
+
+  async sendToAvito(conv, text) {
+    if (!this.avito) throw new Error("Авито не подключён");
+    const sent = await this.avito.send(conv.chatId, text);
+    return { message_id: sent?.id || null };
+  }
+
   // ---------- напоминания ----------
 
   async checkReminders() {
@@ -1185,7 +1242,8 @@ class App {
 
   clientLine(conv) {
     const c = conv.client || {};
-    const via = conv.kind === "business" ? "пишет вам в Telegram" : "пишет боту";
+    const item = conv.kind === "avito" && conv.avitoItem?.title ? ` по объявлению «${esc(truncate(conv.avitoItem.title, 80))}»` : "";
+    const via = conv.kind === "business" ? "пишет вам в Telegram" : conv.kind === "avito" ? `пишет вам на Авито${item}` : "пишет боту";
     return `👤 <b>${esc(c.name || "Клиент")}</b>${c.username ? ` @${esc(c.username)}` : ""} · ${via}`;
   }
 
@@ -1204,6 +1262,10 @@ class App {
     const how = (a) => {
       const where = this.elsewhereNote(a, conv);
       if (conv.kind === "business") return `<i>${where ? `${where} ` : ""}${own}</i>`;
+      if (conv.kind === "avito") {
+        const app = h.hold || !conv.unread?.length ? "Или ответьте прямо в приложении Авито." : "Чат на Авито остался непрочитанным — можно ответить прямо там.";
+        return `<i>${where ? `${where} ${REPLY_HERE}` : "Ответьте реплаем на это сообщение — я отправлю клиенту на Авито."} ${app}</i>`;
+      }
       return `<i>${where ? `${where} ${REPLY_HERE}` : "Ответьте реплаем на это сообщение — я передам клиенту."}</i>`;
     };
     const kb = [[{ text: "✋ Взять диалог", callback_data: `c:take:${conv.id}` }]];
@@ -1280,6 +1342,7 @@ class App {
     const who = `<b>${esc(conv.client.name || "Клиент")}</b>`;
     const caption = `${this.venueLabel(adminId)}📎 ${label} · ${who} · ${fmtTime(nowParts(this.shop.timezone, m.at).minutes)}\n<i>Ответьте реплаем, чтобы написать клиенту.</i>`;
     const extra = m.media.kind === "video_note" ? {} : { caption, parse_mode: "HTML" };
+    if (conv.kind === "avito") return this.sendAvitoMedia(adminId, conv, m, { label, who, caption });
     try {
       let sent;
       if (!this.separateConsole) sent = await this.api.call(method, { chat_id: adminId, [field]: m.media.fileId, ...extra });
@@ -1293,6 +1356,23 @@ class App {
       this.log.warn("Вложение мастеру:", e.message);
       await this.notifyAdmin(adminId, `Не получилось показать вложение (${label.toLowerCase()}) от ${who}: ${esc(e.message)}`, null, conv.id);
     }
+  }
+
+  // Вложение с Авито: фото Telegram забирает сам по ссылке, голосовое — ссылкой (формат файла Авито не обещает)
+  async sendAvitoMedia(adminId, conv, m, { label, who, caption }) {
+    let url = m.media.url || null;
+    try {
+      if (!url && m.media.voiceId && this.avito) url = await this.avito.voiceUrl(m.media.voiceId);
+      if (url && m.media.kind === "photo") {
+        const sent = await this.consoleApi.call("sendPhoto", { chat_id: adminId, photo: url, caption, parse_mode: "HTML" });
+        this.noteRef(adminId, sent?.message_id, conv.id);
+        return sent;
+      }
+    } catch (e) {
+      this.log.warn("Вложение с Авито мастеру:", e.message);
+    }
+    const link = url ? `<a href="${esc(url)}">открыть</a>` : "посмотрите в приложении Авито";
+    return this.notifyAdmin(adminId, `📎 ${label} с Авито · ${who}: ${link}\n<i>Ответьте реплаем, чтобы написать клиенту.</i>`, null, conv.id);
   }
 }
 
