@@ -10,13 +10,14 @@ const { checkLines } = require("./review");
 const { plain } = require("./util");
 
 const MAX_REQUEST = 1024 * 1024;
-const TOKEN_ARG = new Set(["bot", "pool", "panelbot"]); // в этих командах есть токен — в лог только название команды
+const TOKEN_ARG = new Set(["bot", "pool", "panelbot", "avito"]); // в этих командах есть токен — в лог только название команды
 
 function venueLines(p, d) {
   const lines = [`${d.id} · ${d.name}${d.default ? " · основное" : ""}`];
   lines.push(`  для клиентов: ${d.clientLink}`);
   lines.push(`  бот: ${d.bot.mode === "own" ? `свой @${d.bot.username}${d.bot.connected ? "" : " (недоступен — работает общий)"}` : `общий @${d.bot.username}`}`);
   lines.push(`  администраторы: ${d.admins.length ? d.admins.map((a) => `${a.name || "без имени"}${a.username ? ` @${a.username}` : ""} (${a.id})`).join(", ") : "нет"}`);
+  if (d.avito) lines.push(`  Авито: ${d.avito.account || d.avito.userId || "аккаунт ещё не известен"}${d.avito.error ? ` — ⚠️ ${d.avito.error}` : ""}`);
   lines.push(`  услуг: ${d.services} · переписок: ${d.conversations} · активных записей: ${d.bookings}`);
   return lines;
 }
@@ -217,6 +218,28 @@ const COMMANDS = {
     return {
       result: { username: me.username },
       text: `Бот панели — @${me.username}: в @${p.sharedMe.username} теперь все клиенты, а панель мастера и заведения — в @${me.username}. Мастерам точек бот написал об этом.`,
+    };
+  },
+
+  // avito — у каких заведений подключён Авито; avito <заведение> <client_id> <client_secret> — подключить;
+  // avito <заведение> off — отключить
+  async avito(p, [ref, clientId, clientSecret]) {
+    if (!ref) {
+      const list = p.venueList().map((rec) => ({ venue: rec.id, name: p.venueName(rec.id), avito: p.avitoInfo(rec) }));
+      const on = list.filter((x) => x.avito);
+      const line = (x) =>
+        `${x.venue} · ${x.name}: ${x.avito.account || x.avito.userId || "аккаунт ещё не известен"}${x.avito.env ? " (ключ из .env)" : ""}${x.avito.error ? ` — ⚠️ ${x.avito.error}` : ""}`;
+      return { result: list, text: on.length ? on.map(line).join("\n") : "Авито не подключён ни к одному заведению." };
+    }
+    const rec = need(p, ref);
+    if (clientId === "off") {
+      const had = p.disconnectAvito(rec.id);
+      return { result: { venue: rec.id, disconnected: had }, text: had ? `Авито отключён от ${p.venueName(rec.id)}: клиентам на Авито бот больше не отвечает.` : "Авито у заведения и так не подключён." };
+    }
+    const me = await p.connectAvito(rec.id, clientId, clientSecret);
+    return {
+      result: { venue: rec.id, account: me },
+      text: `Авито подключён к ${p.venueName(rec.id)}: аккаунт ${me.name || me.id}. На то, что уже было в чатах, бот не отвечает — только на новые сообщения.`,
     };
   },
 

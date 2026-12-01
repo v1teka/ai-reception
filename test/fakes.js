@@ -193,6 +193,139 @@ class FakeAnthropic {
   }
 }
 
+// Фейковый API Авито: токен, аккаунт, чаты и сообщения мессенджера. Чаты и сообщения — свежие сверху, как у Авито.
+// clientWrites / ownerWrites — сообщение клиента и ответ хозяина аккаунта прямо из приложения Авито.
+class FakeAvito {
+  constructor() {
+    this.reset();
+  }
+
+  reset() {
+    this.calls = [];
+    this.chats = {}; // id -> { id, users, context, created, updated, messages: [] }
+    this.userId = 9000;
+    this.name = "Студия «Ноготки»";
+    this.clientId = "cid";
+    this.clientSecret = "secret";
+    this.tokens = 0;
+    this.validFrom = 0;
+    this.seq = 0;
+    this.clock = () => Math.floor(Date.now() / 1000);
+    this.fail = null; // (method, path) → { status, body } — ответить ошибкой
+  }
+
+  async start() {
+    const { server, url } = await listen((req, res) => this.handle(req, res));
+    this.server = server;
+    this.url = url;
+    return this;
+  }
+
+  async handle(req, res) {
+    const u = new URL(req.url, this.url);
+    const raw = await readBody(req);
+    const type = req.headers["content-type"] || "";
+    const body = type.includes("json") ? JSON.parse(raw || "{}") : Object.fromEntries(new URLSearchParams(raw));
+    const path = u.pathname;
+    this.calls.push({ method: req.method, path, query: Object.fromEntries(u.searchParams), body, auth: req.headers.authorization || "" });
+    const send = (status, obj) => {
+      res.statusCode = status;
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify(obj));
+    };
+    const err = this.fail?.(req.method, path);
+    if (err) return send(err.status, err.body ?? { error: { code: err.status, message: "boom" } });
+    if (path === "/token") {
+      if (body.client_id !== this.clientId || body.client_secret !== this.clientSecret) return send(400, { error: "invalid_client" });
+      return send(200, { access_token: `tok${++this.tokens}`, expires_in: 86400, token_type: "Bearer" });
+    }
+    // Токены до validFrom Авито «отозвал» (истекли раньше срока)
+    const tok = (req.headers.authorization || "").match(/^Bearer tok(\d+)$/);
+    if (!tok || Number(tok[1]) < this.validFrom) return send(401, { error: { code: 401, message: "Unauthorized" } });
+    if (path === "/core/v1/accounts/self") return send(200, { id: this.userId, name: this.name, profile_url: "https://avito.ru/user/abc" });
+    const m = path.match(/^\/messenger\/v\d\/accounts\/(\d+)\/(chats|getVoiceFiles)(?:\/([^/]+))?(?:\/(messages|read))?\/?$/);
+    if (!m || Number(m[1]) !== this.userId) return send(404, { error: { code: 404, message: "not found" } });
+    const [, , what, chatId, sub] = m;
+    if (what === "getVoiceFiles") return send(200, { voices_urls: { [u.searchParams.get("voice_ids")]: "https://avito.example/voice.m4a" } });
+    if (!chatId) {
+      const list = Object.values(this.chats).sort((a, b) => b.updated - a.updated || b.seq - a.seq);
+      return send(200, { chats: list.slice(0, Number(u.searchParams.get("limit") || 100)).map((c) => this.chatView(c)) });
+    }
+    const chat = this.chats[decodeURIComponent(chatId)];
+    if (!chat) return send(404, { error: { code: 404, message: "chat not found" } });
+    if (sub === "read") {
+      chat.readAt = this.clock();
+      return send(200, { ok: true });
+    }
+    if (sub === "messages" && req.method === "POST") {
+      const msg = this.push(chat, { author_id: this.userId, direction: "out", type: "text", content: { text: body.message?.text }, viaApi: true });
+      return send(200, { id: msg.id, created: msg.created, direction: "out", type: "text", content: msg.content });
+    }
+    if (sub === "messages") return send(200, { messages: chat.messages.slice().reverse().map(({ viaApi, ...x }) => x) });
+    return send(200, this.chatView(chat));
+  }
+
+  chatView(c) {
+    const last = c.messages.at(-1);
+    return {
+      id: c.id,
+      created: c.created,
+      updated: c.updated,
+      users: c.users,
+      context: c.context,
+      last_message: last ? { id: last.id, author_id: last.author_id, created: last.created, direction: last.direction, type: last.type, content: last.content } : null,
+    };
+  }
+
+  chat(chatId, { name = "Мария", clientId = 555, item = { id: 77, title: "Маникюр с покрытием гель-лак", price_string: "1 500 ₽", url: "https://avito.ru/77" } } = {}) {
+    if (!this.chats[chatId]) {
+      this.chats[chatId] = {
+        id: chatId,
+        seq: ++this.seq,
+        created: this.clock(),
+        updated: this.clock(),
+        users: [
+          { id: clientId, name },
+          { id: this.userId, name: this.name },
+        ],
+        context: item ? { type: "item", value: item } : null,
+        messages: [],
+      };
+    }
+    return this.chats[chatId];
+  }
+
+  push(chat, msg) {
+    const m = { id: `m${++this.seq}`, created: this.clock(), is_read: false, ...msg };
+    chat.messages.push(m);
+    chat.updated = m.created;
+    chat.seq = this.seq;
+    return m;
+  }
+
+  clientWrites(chatId, text, { type = "text", content = null, ...opts } = {}) {
+    const chat = this.chat(chatId, opts);
+    return this.push(chat, { author_id: chat.users[0].id, direction: "in", type, content: content || { text } });
+  }
+
+  ownerWrites(chatId, text) {
+    return this.push(this.chat(chatId), { author_id: this.userId, direction: "out", type: "text", content: { text } });
+  }
+
+  // Что бот отправил в чат через API
+  sentTo(chatId) {
+    return (this.chats[chatId]?.messages || []).filter((m) => m.viaApi).map((m) => m.content.text);
+  }
+
+  of(method, re) {
+    return this.calls.filter((c) => c.method === method && re.test(c.path));
+  }
+
+  close() {
+    this.server.close();
+  }
+}
+
 let n = 0;
 function message(content, stop_reason) {
   return {
@@ -218,4 +351,4 @@ function tmpFile() {
   return path.join(tmpDir(), "state.json");
 }
 
-module.exports = { FakeTelegram, FakeAnthropic, final, toolUse, message, tmpFile, tmpDir };
+module.exports = { FakeTelegram, FakeAnthropic, FakeAvito, final, toolUse, message, tmpFile, tmpDir };

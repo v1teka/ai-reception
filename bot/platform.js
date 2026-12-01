@@ -18,6 +18,7 @@ const { normalizeShop, emptyShop, fromLlmShop } = require("./shop");
 const { importFromMap } = require("./setup");
 const { collectChecks, reviewShop } = require("./review");
 const { esc, plain, truncate, randomCode, slugify, sleep: realSleep } = require("./util");
+const { AvitoApi, AvitoLink } = require("./avito");
 
 const DAY = 86400000;
 const OWNER_COMMANDS = [
@@ -115,6 +116,7 @@ class Platform {
     this.store = new Store(path.join(this.dataDir, "platform.json"), { log, defaults: defaultPlatformState, normalize: normalizePlatform });
     this.apps = new Map(); // id заведения -> App
     this.ownBots = new Map(); // id заведения -> { api, me, token, poller } — у заведения свой бот
+    this.avitoLinks = new Map(); // id заведения -> AvitoLink — клиенты пишут заведению на Авито
     this.pollers = [];
     this.tasks = new Set();
     this.running = false;
@@ -201,6 +203,7 @@ class Platform {
     });
     this.apps.set(rec.id, app);
     await app.init();
+    await this.startAvito(rec).catch((e) => this.log.error(`Авито заведения ${rec.id}:`, e.message));
     return app;
   }
 
@@ -265,6 +268,7 @@ class Platform {
     for (const p of this.pollers) await p.start();
     await this.startPanelPoller();
     for (const id of this.ownBots.keys()) await this.startOwnPoller(id);
+    for (const link of this.avitoLinks.values()) link.start();
   }
 
   async startPanelPoller() {
@@ -304,6 +308,7 @@ class Platform {
     for (const p of this.pollers) p.stop();
     this.panelPoller?.stop();
     for (const own of this.ownBots.values()) own.poller?.stop();
+    for (const link of this.avitoLinks.values()) link.stop();
     await Promise.all([...this.apps.values()].map((a) => a.idle(maxMs))).catch(() => this.log.warn("Не все ответы успели уйти — отвечу после перезапуска."));
     this.flush();
   }
@@ -466,6 +471,8 @@ class Platform {
       app.stop();
     }
     this.apps.delete(id);
+    this.avitoLinks.get(id)?.stop();
+    this.avitoLinks.delete(id);
     if (rec.bot?.mode === "own") this.toPool(rec.bot, { from: id });
     this.stopOwnBot(id);
     delete this.state.venues[id];
@@ -551,6 +558,7 @@ class Platform {
       services: app?.shop.services.length || 0,
       conversations: app ? Object.keys(app.state.conversations).length : 0,
       bookings: app ? app.state.bookings.filter((b) => b.status === "active").length : 0,
+      avito: this.avitoInfo(rec),
       createdAt: rec.createdAt,
     };
   }
@@ -1409,6 +1417,96 @@ class Platform {
       this.toPool({ id: bot.id, username: bot.username, token, managed: true, creatorId: creator.id });
       return this.sendHtml(api, creator.id, `⚠️ Бот @${esc(bot.username)} создан, но к заведению не подключился: ${esc(e.message)}. Он в запасе — подключить можно в /venues.`);
     }
+  }
+
+  // ---------- Авито ----------
+
+  // Ключ Авито у заведения — из .env (AVITO_CLIENT_ID и AVITO_CLIENT_SECRET: у AVITO_VENUE или у основного заведения)
+  // или подключённый командой avito (лежит в platform.json, как токены ботов). Ключ из .env важнее и меняется только там.
+  envAvitoVenue() {
+    if (!this.cfg.avitoClientId || !this.cfg.avitoClientSecret) return null;
+    const rec = this.cfg.avitoVenue ? this.findVenue(this.cfg.avitoVenue) : this.state.venues[this.state.defaultVenue];
+    return rec?.id || null;
+  }
+
+  avitoCreds(rec) {
+    if (this.envAvitoVenue() === rec.id) return { clientId: this.cfg.avitoClientId, clientSecret: this.cfg.avitoClientSecret, env: true };
+    if (rec.avito?.clientId && rec.avito?.clientSecret) return { clientId: rec.avito.clientId, clientSecret: rec.avito.clientSecret, env: false };
+    return null;
+  }
+
+  makeAvitoApi({ clientId, clientSecret }) {
+    return new AvitoApi({ clientId, clientSecret, base: this.cfg.avitoApiBase, now: this.now });
+  }
+
+  // Подключить Авито к запущенному заведению — при запуске и после команды avito. Ключ не подошёл или Авито
+  // недоступен — опрос всё равно идёт и пробует снова, причина — в логе и в `node bot/cli.js avito`.
+  // Проверка ключа — в фоне: медленный Авито не должен задерживать запуск бота (автодеплой ждёт «Бот @… запущен»).
+  async startAvito(rec) {
+    this.stopAvito(rec.id);
+    const creds = this.avitoCreds(rec);
+    const app = this.apps.get(rec.id);
+    if (!creds || !app) return null;
+    const link = new AvitoLink({ api: this.makeAvitoApi(creds), app, log: this.venueLog(rec), intervalMs: this.cfg.avitoPollMs });
+    app.avito = link;
+    this.avitoLinks.set(rec.id, link);
+    this.run(async () => {
+      try {
+        const me = await link.connect();
+        this.log.info(`Авито у заведения ${rec.id}: аккаунт ${me.name || me.id}${creds.env ? " (ключ из .env)" : ""}`);
+      } catch (e) {
+        link.lastError = e.message;
+        this.log.error(`Авито у заведения ${rec.id} не подключился, пробую дальше:`, e.message);
+      }
+    });
+    if (this.running) link.start();
+    return link;
+  }
+
+  stopAvito(id) {
+    const link = this.avitoLinks.get(id);
+    if (!link) return;
+    link.stop();
+    this.avitoLinks.delete(id);
+    const app = this.apps.get(id);
+    if (app?.avito === link) app.avito = null;
+  }
+
+  // Команда avito <заведение> <client_id> <client_secret>. Ключ проверяем до сохранения: чей он и пускает ли Авито
+  // в мессенджер (без подписки «Расширенный» или «Максимальный» в «Услугах» — нет)
+  async connectAvito(id, clientId, clientSecret) {
+    const rec = this.state.venues[id];
+    if (!rec) throw new Error("Нет такого заведения");
+    if (!clientId || !clientSecret) throw new Error("Нужны client_id и client_secret из личного кабинета Авито (раздел API)");
+    if (this.envAvitoVenue() === id) throw new Error("У этого заведения ключ Авито из .env (AVITO_CLIENT_ID) — он важнее и меняется только там");
+    const api = this.makeAvitoApi({ clientId, clientSecret });
+    const me = await api.self();
+    await api.chats({ limit: 1 });
+    // Один аккаунт — одному заведению: иначе каждому клиенту ответили бы дважды
+    const busy = [...this.avitoLinks].find(([vid, l]) => vid !== id && String(l.st.userId) === String(me.id));
+    if (busy) throw new Error(`Этот аккаунт Авито уже подключён к ${this.venueName(busy[0])}`);
+    rec.avito = { clientId, clientSecret, userId: me.id, name: me.name || "", connectedAt: this.now() };
+    this.save();
+    await this.startAvito(rec);
+    return { id: me.id, name: me.name || "" };
+  }
+
+  disconnectAvito(id) {
+    const rec = this.state.venues[id];
+    if (!rec) throw new Error("Нет такого заведения");
+    if (this.envAvitoVenue() === id) throw new Error("Ключ Авито этого заведения — в .env (AVITO_CLIENT_ID): уберите его там и перезапустите бота");
+    const had = Boolean(rec.avito || this.avitoLinks.has(id));
+    delete rec.avito;
+    this.stopAvito(id);
+    this.save();
+    return had;
+  }
+
+  avitoInfo(rec) {
+    const link = this.avitoLinks.get(rec.id);
+    if (!link) return null;
+    const i = link.info();
+    return { account: i.name || null, userId: i.userId, env: this.envAvitoVenue() === rec.id, error: i.error || null, polling: i.running };
   }
 
   // ---------- сообщения владельцам ----------

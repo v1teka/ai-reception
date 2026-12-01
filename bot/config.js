@@ -41,6 +41,14 @@ function loadConfig(env = process.env) {
       maxMs: num(env.TYPING_MAX_MS, 12000),
       pauseMs: num(env.TYPING_PAUSE_MS, 500), // пауза между «пузырями»
     },
+    // Авито: клиенты пишут заведению в мессенджере Авито (avito.js). Ключ из личного кабинета Авито — у заведения
+    // AVITO_VENUE (id или ссылка; по умолчанию основное). Другим заведениям — командой node bot/cli.js avito
+    avitoClientId: env.AVITO_CLIENT_ID || "",
+    avitoClientSecret: env.AVITO_CLIENT_SECRET || "",
+    avitoVenue: env.AVITO_VENUE || "",
+    avitoPollMs: num(env.AVITO_POLL_MS, 5000), // как часто смотреть новые сообщения
+    avitoApiBase: env.AVITO_API_BASE || "https://api.avito.ru",
+
     debounceMs: num(env.DEBOUNCE_MS, 1500), // ждём, не допишет ли клиент ещё
     reminderMinutes: num(env.REMINDER_MINUTES, 120),
     // Данные: state.json — первое заведение (так было до нескольких заведений), platform.json — список заведений,
