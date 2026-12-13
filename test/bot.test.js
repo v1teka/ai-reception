@@ -5884,3 +5884,27 @@ test("режим секретаря: фото от незнакомого — б
   assert.equal(sentMedia("sendPhoto", MASTER).length, 1);
   assert.ok(card(MASTER));
 });
+
+test("Business: бота панели к Telegram не подключают — он говорит, кого подключить, и клиентам не отвечает", async () => {
+  const app = await makeApp({ adminBot: true });
+  const bc = { id: "bcPanel", user: user(OWNER, "Мастер"), user_chat_id: OWNER, date: 0, rights: { can_reply: true, can_read_messages: true }, is_enabled: true };
+  await app.handleUpdate({ update_id: upd++, business_connection: bc }, "console");
+  const said = tg.of("sendMessage", (q) => q.chat_id === OWNER).at(-1);
+  assert.equal(said.token, "admin-token");
+  assert.match(said.params.text, /^Этот бот — только панель мастера: отвечать клиентам из вашего Telegram он не может\. Подключите вместо него @test_bot/);
+  assert.deepEqual(app.state.businessConnections, {});
+  await app.handleUpdate(
+    {
+      update_id: upd++,
+      business_message: { message_id: upd, business_connection_id: "bcPanel", chat: { id: 809, type: "private", first_name: "Анна" }, from: user(809, "Анна"), date: 0, text: "Здравствуйте" },
+    },
+    "console"
+  );
+  await app.idle();
+  assert.equal(an.requests.length, 0);
+  assert.deepEqual(texts(809), []);
+  // Отключил бота панели в Telegram — сказать нечего
+  const before = tg.calls.length;
+  await app.handleUpdate({ update_id: upd++, business_connection: { ...bc, is_enabled: false } }, "console");
+  assert.equal(tg.calls.length, before);
+});

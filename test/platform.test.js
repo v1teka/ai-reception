@@ -1023,3 +1023,68 @@ test("пометка заведения в кнопках: дописывает�
   assert.deepEqual(untag("m:panel"), { venue: null, data: "m:panel" });
   assert.deepEqual(parseArgs(["add", "x.json", "--slug", "s", "--quiet", "--json"]), { args: ["add", "x.json"], opts: { slug: "s", quiet: true, json: true } });
 });
+
+test("Telegram Business у владельца двух заведений: подключение — к заведению из панели, там и режим секретаря; права и отключение его не переносят", async () => {
+  const p = await makePlatform({ adminBot: true });
+  const { app } = await createByUrl(p);
+  const demo = p.apps.get("v1");
+  // Как клиент владелец пишет демо-точке, а в боте панели открыл вторую и включил там режим секретаря
+  await says(p, OWNER, "/start demo");
+  await p.idle();
+  await press(p, OWNER, `${app.venueId}|m:settings`, { source: "console" });
+  await press(p, OWNER, `${app.venueId}|s:secon`, { source: "console" });
+  assert.equal(p.userVenue(OWNER), "v1");
+  assert.equal(p.state.users[OWNER].admin, app.venueId);
+  assert.equal(app.state.admins[OWNER].secretary.on, true);
+
+  const connect = (extra = {}, source = "main") =>
+    p.handleShared(
+      {
+        update_id: ++upd,
+        business_connection: { id: "bcV", user: user(OWNER, "Виктор"), user_chat_id: OWNER, date: 1000, rights: { can_reply: true, can_read_messages: true }, is_enabled: true, ...extra },
+      },
+      source
+    );
+
+  // Бот панели подключить нельзя: он скажет, кого подключить, и ничего не запомнит
+  await connect({ id: "bcPanel" }, "console");
+  assert.match(lastFrom(OWNER, "admin-token"), /^Этот бот — только панель мастера[\s\S]*Подключите вместо него @test_bot/);
+  assert.equal(p.state.business.bcPanel, undefined);
+  assert.ok(p.sharedApps().every((a) => !a.state.businessConnections.bcPanel));
+
+  await connect();
+  assert.equal(p.state.business.bcV, app.venueId);
+  assert.ok(app.state.businessConnections.bcV);
+  assert.equal(demo.state.businessConnections.bcV, undefined);
+  const hello = tg.of("sendMessage", (q) => q.chat_id === OWNER && /Бот подключён/.test(q.text)).at(-1);
+  assert.equal(hello.token, "main-token");
+  assert.match(hello.params.text, /^🏪 <b>Барбершоп Тест<\/b>\n✅ <b>Бот подключён к вашему Telegram\.<\/b>/);
+  assert.match(hello.params.text, /Клиентам бот отвечает от точки «Барбершоп Тест» — той, чью панель вы открывали последней\./);
+
+  // Клиент пишет владельцу в личку — отвечает секретарь второй точки
+  an.respond = () => final({ reply: "Стрижка — 1 500 ₽.", confidence: 0.95, handoff: false, handoff_reason: "", hold: "", personal: false });
+  await p.handleShared({
+    update_id: ++upd,
+    business_message: { business_connection_id: "bcV", message_id: 7002, chat: { id: 611, type: "private", first_name: "Анна" }, from: user(611, "Анна"), date: 0, text: "Сколько стоит стрижка?" },
+  });
+  await p.idle();
+  assert.match(an.requests.at(-1).body.system[0].text, /^Ты ведёшь переписку с клиентами точки «Барбершоп Тест» в личном Telegram её администратора/);
+  assert.equal(tg.of("sendMessage", (q) => q.business_connection_id === "bcV" && q.chat_id === 611).at(-1)?.params.text, "Стрижка — 1 500 ₽.");
+
+  // Открыл панель демо-точки и поменял права, потом отключил бота — подключение там же, где было
+  await press(p, OWNER, "v1|m:settings", { source: "console" });
+  await press(p, OWNER, "v1|m:settings", { source: "console" });
+  assert.equal(p.state.users[OWNER].admin, "v1");
+  await connect({ rights: { can_reply: true } });
+  assert.equal(p.state.business.bcV, app.venueId);
+  assert.equal(app.state.businessConnections.bcV.rights.can_read_messages, undefined);
+  await connect({ is_enabled: false });
+  assert.equal(p.state.business.bcV, app.venueId);
+  assert.equal(app.state.businessConnections.bcV.enabled, false);
+  // Подключил снова — подключение у демо-точки, а из второй ушло: её панель не скажет, что бот подключён
+  await connect({ date: 2000 });
+  assert.equal(p.state.business.bcV, "v1");
+  assert.ok(demo.state.businessConnections.bcV);
+  assert.equal(app.state.businessConnections.bcV, undefined);
+  assert.match(lastFrom(OWNER, "main-token"), /^🏪 <b>Демо-барбершоп «Бритва»<\/b>\n✅ <b>Бот подключён/);
+});
