@@ -896,7 +896,9 @@ test("Business: читает только когда отвечает; отве�
       is_enabled: true,
     },
   });
-  assert.match(tg.sentTo(OWNER).at(-1).params.text, /Бот подключён/);
+  // Следом — экран режима секретаря (он выключен: бот отвечает как раньше)
+  assert.match(tg.sentTo(OWNER).at(-2).params.text, /Бот подключён/);
+  assert.match(tg.sentTo(OWNER).at(-1).params.text, /Режим секретаря<\/b> · выключен/);
 
   const biz = (id, text, from = user(601, "Пётр", "petr"), extra = {}) =>
     app.handleUpdate({
@@ -5673,4 +5675,212 @@ test("фото пришло, пока бот дописывал начатый �
   await app.idle();
   assert.match(card().params.text, /А так сможете\?\n\[фото\]\n\[фото\]/);
   assert.deepEqual(sentMedia("sendPhoto", OWNER).map((c) => c.params.photo), ["p1", "p2"]);
+});
+
+// ---------- режим секретаря ----------
+
+// Ответ ИИ в режиме секретаря; personal — пишут администратору по личному делу
+const secretaryReply = (reply, personal = false) => final({ reply, confidence: 0.95, handoff: false, handoff_reason: "", hold: "", personal });
+
+test("режим секретаря: экран приходит при подключении Business, имя — из Telegram; включают, меняют род и имя в настройках", async () => {
+  const app = await makeApp();
+  await bizConnect(app);
+  const [hello, screen] = tg.sentTo(OWNER).slice(-2);
+  assert.match(hello.params.text, /Бот подключён/);
+  assert.match(screen.params.text, /🗣 <b>Режим секретаря<\/b> · выключен/);
+  assert.match(screen.params.text, /👤 Имя: <b>Мастер<\/b>/);
+  assert.match(screen.params.text, /Бот подключён к вашему Telegram ✅/);
+  assert.ok(buttons(screen).includes("s:secon"));
+  assert.deepEqual(app.state.admins[OWNER].secretary, { on: false, name: "Мастер", gender: "" });
+
+  // Подключение пришло снова (поменяли права) — экран второй раз не приходит, только напоминание, где он
+  const before = tg.sentTo(OWNER).length;
+  await bizConnect(app);
+  assert.equal(tg.sentTo(OWNER).length, before + 1);
+  assert.match(tg.sentTo(OWNER).at(-1).params.text, /Бот подключён[\s\S]*включите режим секретаря: \/settings → «Режим секретаря»/);
+
+  await press(app, "m:settings");
+  assert.ok(buttons(tg.of("editMessageText").at(-1)).includes("s:sec"));
+  await press(app, "s:sec");
+  await press(app, "s:secon");
+  await press(app, "s:secg:f");
+  const shown = tg.of("editMessageText").at(-1);
+  assert.match(shown.params.text, /· включён ✅/);
+  assert.match(shown.params.text, /✍️ О себе: в женском роде/);
+  assert.ok(buttons(shown).includes("s:secoff"));
+  assert.deepEqual(app.state.admins[OWNER].secretary, { on: true, name: "Мастер", gender: "f" });
+
+  // Имя попадает в подсказку для ИИ: ссылки и цифры не годятся
+  await press(app, "s:secname");
+  assert.match(tg.sentTo(OWNER).at(-1).params.text, /Как вас называть клиентам\?/);
+  await adminSays(app, "https://t.me/spam 123");
+  await app.idle();
+  assert.match(tg.sentTo(OWNER).at(-1).params.text, /Пришлите имя текстом/);
+  assert.equal(app.state.admins[OWNER].secretary.name, "Мастер");
+  await adminSays(app, "Анна  Сергеевна");
+  await app.idle();
+  assert.equal(app.state.admins[OWNER].secretary.name, "Анна Сергеевна");
+  assert.equal(app.state.admins[OWNER].mode, null);
+  assert.match(tg.sentTo(OWNER).at(-1).params.text, /👤 Имя: <b>Анна Сергеевна<\/b>/);
+  assert.equal(an.requests.length, 0, "имя — без ИИ");
+
+  await press(app, "s:secoff");
+  assert.equal(app.state.admins[OWNER].secretary.on, false);
+  assert.match(tg.of("editMessageText").at(-1).params.text, /· выключен/);
+});
+
+test("режим секретаря: в личных чатах администратора ИИ пишет от его имени, в чате с самим ботом — как раньше", async () => {
+  const app = await makeApp();
+  await bizConnect(app);
+  // Режим выключен — бот, как и раньше, онлайн-администратор точки
+  an.respond = () => confident("Стрижка — 1 800 ₽.");
+  await bizSays(app, 801, "Сколько стоит стрижка?");
+  await app.idle();
+  assert.match(an.requests.at(-1).body.system[0].text, /^Ты — онлайн-администратор точки/);
+  assert.ok(!an.requests.at(-1).body.output_config.format.schema.required.includes("personal"));
+
+  await press(app, "s:secon");
+  await press(app, "s:secg:m");
+  an.respond = () => secretaryReply("Завтра есть 12:00 и 16:30. Записать?");
+  await bizSays(app, 801, "А завтра есть время?");
+  await app.idle();
+  assert.equal(texts(801).at(-1), "Завтра есть 12:00 и 16:30. Записать?");
+  assert.equal(tg.of("readBusinessMessage").length, 2);
+  const req = an.requests.at(-1).body;
+  assert.match(req.system[0].text, /в личном Telegram её администратора/);
+  assert.match(req.system[0].text, /Администратора зовут Мастер/);
+  assert.match(req.system[0].text, /О себе пиши в мужском роде/);
+  assert.match(req.system[1].text, /В hold тоже пиши от первого лица/);
+  assert.doesNotMatch(req.system[1].text, /Этот собеседник — клиент/);
+  assert.ok(req.output_config.format.schema.required.includes("personal"));
+
+  // Клиент пишет самому боту — тот отвечает от имени точки, как раньше
+  an.respond = () => confident("Здравствуйте! Подскажу.");
+  await clientSays(app, 802, "Здравствуйте");
+  await app.idle();
+  const direct = an.requests.at(-1).body;
+  assert.match(direct.system[0].text, /^Ты — онлайн-администратор точки/);
+  assert.ok(!direct.output_config.format.schema.required.includes("personal"));
+});
+
+test("режим секретаря: на личное сообщение бот не отвечает и не читает его, а администратору — одно уведомление", async () => {
+  const app = await makeApp();
+  await bizConnect(app);
+  await press(app, "s:secon");
+  an.respond = () => secretaryReply("Стрижка — 1 800 ₽.");
+  await bizSays(app, 803, "Сколько стоит стрижка?");
+  await app.idle();
+
+  const friend = user(804, "Серёга", "serega");
+  an.respond = () => secretaryReply("", true);
+  await bizSays(app, 804, "Здорово! В субботу на дачу едешь?", { from: friend });
+  await app.idle();
+  const conv = lastConv(app);
+  assert.deepEqual(texts(804), []);
+  assert.equal(typingCalls(804), 0, "даже не «печатает»");
+  assert.equal(tg.of("readBusinessMessage").length, 1, "прочитано только сообщение клиента");
+  assert.equal(conv.status, "admin");
+  assert.equal(conv.personal, true);
+  const note = tg.sentTo(OWNER).at(-1);
+  assert.match(note.params.text, /🔕 <b>Серёга<\/b> пишет вам, похоже, по личному делу: «Здорово! В субботу на дачу едешь\?»/);
+  assert.deepEqual(buttons(note), [`c:bot:${conv.id}`]);
+
+  // Дальше бот в этом чате молчит: ИИ не зовёт и в панель ничего не шлёт — переписка и так у администратора в Telegram
+  const sent = tg.sentTo(OWNER).length;
+  await bizSays(app, 804, "Ау", { from: friend });
+  await app.idle();
+  assert.equal(an.requests.length, 2);
+  assert.equal(tg.sentTo(OWNER).length, sent);
+
+  // В списках панели личного чата нет; в карточке — что бот здесь не отвечает, и «Это клиент» вместо «Завершить»
+  await press(app, "m:list:current");
+  const list = tg.of("editMessageText").at(-1).params.text;
+  assert.match(list, /Анна/);
+  assert.doesNotMatch(list, /Серёга/);
+  await press(app, "m:panel");
+  assert.match(tg.of("editMessageText").at(-1).params.text, /✋ Ведёте вы: <b>0<\/b>\n💬 Переписок за сутки: <b>1<\/b>/);
+  assert.ok(!buttons(tg.of("editMessageText").at(-1)).includes("m:list:mine"));
+  await press(app, `c:open:${conv.id}`);
+  const card = tg.of("editMessageText").at(-1);
+  assert.match(card.params.text, /🔕 <b>Серёга<\/b> @serega · пишут вам по личному — бот не отвечает/);
+  assert.ok(buttons(card).includes(`c:bot:${conv.id}`));
+  assert.ok(!buttons(card).includes(`c:close:${conv.id}`));
+
+  // «Это клиент»: бот отвечает на то, что осталось без ответа, и больше так не решает
+  an.respond = () => secretaryReply("Здравствуйте! В субботу работаю до 20:00 — записать вас?");
+  await press(app, `c:bot:${conv.id}`);
+  await app.idle();
+  assert.equal(conv.personal, false);
+  assert.equal(conv.clientConfirmed, true);
+  assert.deepEqual(texts(804), ["Здравствуйте! В субботу работаю до 20:00 — записать вас?"]);
+  assert.equal(an.requests.at(-1).body.messages.at(-1).content, "Здорово! В субботу на дачу едешь?\nАу");
+  assert.match(an.requests.at(-1).body.system[1].text, /Этот собеседник — клиент: так сказал сам администратор/);
+  an.respond = () => secretaryReply("Хорошо, жду вас в 12:00.", true);
+  await bizSays(app, 804, "Давайте на 12", { from: friend });
+  await app.idle();
+  assert.equal(texts(804).at(-1), "Хорошо, жду вас в 12:00.", "администратор сказал, что это клиент, — отметке ИИ не верим");
+});
+
+test("режим секретаря: личный чат не возвращается боту ни после «Завершить диалог», ни когда мастера убрали из точки", async () => {
+  const app = await makeApp();
+  const MASTER = 301;
+  app.ensureAdmin({ id: MASTER, first_name: "Руслан" }, "admin");
+  await app.handleUpdate({
+    update_id: upd++,
+    business_connection: { id: "bcM", user: user(MASTER, "Руслан"), user_chat_id: MASTER, date: 0, rights: { can_reply: true, can_read_messages: true }, is_enabled: true },
+  });
+  assert.deepEqual(app.state.admins[MASTER].secretary, { on: false, name: "Руслан", gender: "" });
+  await press(app, "s:secon", "main", MASTER);
+  an.respond = () => secretaryReply("", true);
+  await bizSays(app, 805, "Брат, займи до пятницы", { connId: "bcM", from: user(805, "Дима", "dima") });
+  await app.idle();
+  const conv = lastConv(app);
+  assert.equal(conv.personal, true);
+  assert.match(tg.sentTo(MASTER).at(-1).params.text, /<b>Дима<\/b> пишет вам, похоже, по личному делу/);
+
+  // Кнопка «Завершить диалог» из старого сообщения: разговор закрыт, но бот в этом чате по-прежнему молчит
+  await press(app, `c:close:${conv.id}`, "main", MASTER);
+  assert.equal(conv.status, "admin");
+  assert.equal(conv.personal, true);
+  await bizSays(app, 805, "Ну что?", { connId: "bcM", from: user(805, "Дима", "dima") });
+  await app.idle();
+  assert.equal(an.requests.length, 1);
+
+  assert.equal(await app.removeAdmin(MASTER), true);
+  await app.idle();
+  assert.equal(conv.status, "admin");
+  assert.equal(an.requests.length, 1);
+  assert.deepEqual(texts(805), []);
+});
+
+test("режим секретаря: фото от незнакомого — бот не пишет «посмотрю» и не шлёт фото коллегам; от клиента — как раньше", async () => {
+  const MASTER = 200;
+  const app = await makeApp({ env: { ADMIN_IDS: String(MASTER) } });
+  await bizConnect(app);
+  await press(app, "s:secon");
+  const photo = (id) => ({ photo: [{ file_id: id, width: 10, height: 10 }] });
+
+  // Первое же сообщение — фото: клиент это или друг, неизвестно
+  await bizSays(app, 806, undefined, { from: user(806, "Лена", "lena"), extra: { ...photo("f1"), caption: "смотри, какой закат" } });
+  await app.idle();
+  const conv = lastConv(app);
+  assert.deepEqual(texts(806), []);
+  assert.equal(tg.of("readBusinessMessage").length, 0);
+  assert.equal(conv.personal, true);
+  assert.equal(an.requests.length, 0);
+  assert.equal(sentMedia("sendPhoto", MASTER).length, 0, "коллегам чужое фото не уходит");
+  assert.doesNotMatch(texts(MASTER).join("\n"), /Лена/);
+  const note = tg.sentTo(OWNER).at(-1);
+  assert.match(note.params.text, /🔕 <b>Лена<\/b>: «\[фото\] смотри, какой закат»\nКлиент это или знакомый, бот не знает/);
+  assert.deepEqual(buttons(note), [`c:bot:${conv.id}`]);
+
+  // С клиентом бот уже переписывался — фото, как и раньше, уходит мастеру карточкой, а клиенту — «посмотрю»
+  an.respond = () => secretaryReply("Стрижка — 1 800 ₽.");
+  await bizSays(app, 807, "Сколько стоит стрижка?");
+  await app.idle();
+  await bizSays(app, 807, undefined, { extra: photo("f2") });
+  await app.idle();
+  assert.deepEqual(texts(807), ["Стрижка — 1 800 ₽.", "Посмотрю и скоро отвечу"]);
+  assert.equal(sentMedia("sendPhoto", MASTER).length, 1);
+  assert.ok(card(MASTER));
 });

@@ -39,6 +39,18 @@ const STATUS = {
   admin: { icon: "✋", text: "ведёт мастер" },
   bot: { icon: "🤖", text: "ведёт бот" },
 };
+// Секретарю написали по личному делу (App.leavePersonal): бот в этом чате не отвечает
+const PERSONAL = { icon: "🔕", text: "пишут вам по личному — бот не отвечает" };
+
+// Режим секретаря: как бот пишет о себе от лица администратора (assistant.js, voiceOf)
+const GENDER_LABEL = { f: "в женском роде («записала»)", m: "в мужском роде («записал»)", "": "без рода («готово, вы записаны»)" };
+
+// Имя, которым секретарь представляется клиентам: буквы, пробел, дефис, точка, апостроф — без ссылок, цифр
+// и кавычек (имя попадает в подсказку для ИИ). Не годится — пустая строка.
+function secretaryName(text) {
+  const name = String(text || "").replace(/\s+/g, " ").trim();
+  return /^[\p{L}\p{M}][\p{L}\p{M} .'’-]{0,39}$/u.test(name) ? name : "";
+}
 
 const methods = {
   // ---------- общие помощники ----------
@@ -77,7 +89,8 @@ const methods = {
 
   lists() {
     const now = this.now();
-    const all = Object.values(this.state.conversations).filter((c) => c.messages.some((m) => m.role === "client"));
+    // Личные чаты администратора (пишут ему по личному, бот там не отвечает) в списках не показываем
+    const all = Object.values(this.state.conversations).filter((c) => !c.personal && c.messages.some((m) => m.role === "client"));
     const waiting = all.filter((c) => c.status === "waiting").sort((a, b) => (a.handoff?.at || 0) - (b.handoff?.at || 0));
     const mine = all.filter((c) => c.status === "admin").sort((a, b) => b.updatedAt - a.updatedAt);
     const current = all.filter((c) => now - c.updatedAt < DAY).sort((a, b) => b.updatedAt - a.updatedAt);
@@ -165,7 +178,7 @@ const methods = {
     const c = this.conv(convId);
     if (!c) return this.show(adminId, "Переписка не найдена.", [BACK], cq);
     const tz = this.shop.timezone;
-    const st = STATUS[c.status];
+    const st = c.personal ? PERSONAL : STATUS[c.status];
     const lines = [
       `${this.venueLabel(adminId)}${st.icon} <b>${esc(c.client.name || "Клиент")}</b>${c.client.username ? ` @${esc(c.client.username)}` : ""} · ${st.text}`,
       c.kind === "business"
@@ -202,13 +215,14 @@ const methods = {
       if (row.length) kb.push(row);
       kb.push([btn("🔁 Бот, попробуй ещё", `c:retry:${c.id}`)]);
     }
-    if (c.status === "admin") {
+    if (c.personal) kb.push([btn("🤖 Это клиент — пусть бот ответит", `c:bot:${c.id}`)]);
+    else if (c.status === "admin") {
       const row = [];
       if (this.dialogFocus(this.admin(adminId)) !== c.id && !own) row.push(btn("✍️ Писать сюда", `c:write:${c.id}`));
       row.push(btn("🤖 Вернуть боту", `c:bot:${c.id}`));
       kb.push(row);
     }
-    if (!c.session?.closed) kb.push([btn("✅ Завершить диалог", `c:close:${c.id}`)]);
+    if (!c.session?.closed && !c.personal) kb.push([btn("✅ Завершить диалог", `c:close:${c.id}`)]);
     // Вложения из показанных сообщений: по кнопке бот пришлёт само фото, голосовое или файл
     const media = shown.filter((m) => m.media && m.seq).slice(-6);
     for (let i = 0; i < media.length; i += 2) {
@@ -335,10 +349,47 @@ const methods = {
       [btn("✏️ Изменить словами или фото", "s:edit")],
       [btn("📚 Знания", "s:kn"), btn("📋 Всё целиком", "s:all")],
       [btn(`⏱ Слот: ${s.slotMinutes} мин`, "s:slot"), btn(`🎲 Демо-занятость: ${s.demoBusy ? "вкл" : "выкл"}`, "s:busy")],
+      [btn(`🗣 Режим секретаря: ${this.admin(adminId)?.secretary?.on ? "вкл" : "выкл"}`, "s:sec")],
     ];
     if (this.role(adminId) === "owner") kb.push([btn("🧹 Сбросить точку", "s:reset")]);
     kb.push(BACK);
     return this.show(adminId, lines.join("\n"), kb, cq);
+  },
+
+  // Режим секретаря — у каждого мастера свой: бот, подключённый к его личному Telegram (Business), пишет клиентам
+  // как он сам — от первого лица, его именем и в его роде (App.secretaryOf, assistant.js)
+  async showSecretary(adminId, cq) {
+    const s = this.admin(adminId)?.secretary || {};
+    const gender = s.gender || "";
+    const lines = [
+      `🗣 <b>Режим секретаря</b> · ${s.on ? "включён ✅" : "выключен"}`,
+      "",
+      `Клиенты пишут вам в личный Telegram, а бот отвечает за вас: от первого лица и вашим именем, как администратор «${esc(this.shop.name || "точки")}». Подсказывает по услугам и ценам, подбирает время и записывает, а что решить не может — пишет «уточню» и зовёт вас.`,
+      "На личные сообщения (друзья, родные, коллеги) бот не отвечает: такой чат остаётся непрочитанным, а вам придёт короткое уведомление.",
+      "Если собеседник прямо спросит, не бот ли ему отвечает, бот не станет отрицать: скажет, что сейчас за вас отвечает ИИ-помощник.",
+      "",
+      `👤 Имя: ${s.name ? `<b>${esc(s.name)}</b>` : "не указано — бот не будет называть себя по имени"}`,
+      `✍️ О себе: ${GENDER_LABEL[gender]}`,
+      this.businessConnOf(adminId)
+        ? "📱 Бот подключён к вашему Telegram ✅"
+        : `📱 Бот ещё не подключён к вашему Telegram — без этого режим не работает. Подключить: Настройки → Telegram для бизнеса → Чат-боты → @${esc(this.me?.username || "бот")}.`,
+    ];
+    const mark = (g) => (gender === g ? "✓ " : "");
+    const kb = [
+      [s.on ? btn("⏸ Выключить", "s:secoff") : btn("✅ Включить", "s:secon")],
+      [btn(`${mark("f")}«записала»`, "s:secg:f"), btn(`${mark("m")}«записал»`, "s:secg:m"), btn(`${mark("")}без рода`, "s:secg:n")],
+      [btn("✏️ Изменить имя", "s:secname")],
+      [btn("◀️ Настройки", "m:settings")],
+    ];
+    return this.show(adminId, lines.join("\n"), kb, cq);
+  },
+
+  // Настройки секретаря мастера a, впервые — с именем из Telegram
+  secretaryOfAdmin(a) {
+    const conn = this.businessConnOf(a.id);
+    const name = secretaryName(conn?.firstName) || secretaryName(String(a.name || "").split(" ")[0]);
+    a.secretary ||= { on: false, name, gender: "" };
+    return a.secretary;
   },
 
   async showKnowledge(adminId, cq) {
@@ -475,6 +526,16 @@ const methods = {
       this.touchSetup(a); // настройка ответила мастеру — он ею занят
       return this.sendHtml(adminId, t, kb ? { reply_markup: { inline_keyboard: kb } } : {});
     };
+
+    // Имя для режима секретаря — просто текст, ИИ не нужен
+    if (a.mode === "await_secname") {
+      const name = secretaryName(text);
+      if (!name) return say("Пришлите имя текстом: буквами, без цифр и ссылок, до 40 символов.", [[btn("❌ Отменить", "s:cancel")]]);
+      this.secretaryOfAdmin(a).name = name;
+      this.setMode(a, null);
+      return this.showSecretary(adminId);
+    }
+
     const imageList = [];
     for (const it of items.filter((i) => i.file)) {
       try {
@@ -598,6 +659,21 @@ const methods = {
         this.shop.demoBusy = !this.shop.demoBusy;
         this.save();
         return this.showSettings(adminId, cq);
+      case "sec":
+        return this.showSecretary(adminId, cq);
+      case "secon":
+      case "secoff":
+        this.secretaryOfAdmin(a).on = act === "secon";
+        this.save();
+        return this.showSecretary(adminId, cq);
+      case "secg":
+        this.secretaryOfAdmin(a).gender = arg === "f" || arg === "m" ? arg : "";
+        this.save();
+        return this.showSecretary(adminId, cq);
+      case "secname":
+        this.secretaryOfAdmin(a);
+        this.startSetup(a, "await_secname");
+        return say("✏️ Как вас называть клиентам? Напишите имя — например, «Анна» или «Анна Сергеевна».", cancelKb);
       case "reset":
         if (this.role(adminId) !== "owner") return;
         return this.show(
@@ -727,7 +803,8 @@ const methods = {
     if (!a || this.role(adminId) === "owner" || this.cfg.adminIds.includes(Number(adminId))) return false;
     const resume = [];
     for (const c of Object.values(this.state.conversations)) {
-      if (c.status !== "admin" || Number(c.handledBy) !== Number(adminId)) continue;
+      // Личные чаты мастера (режим секретаря) не трогаем: бот там не отвечал и отвечать не начнёт
+      if (c.status !== "admin" || Number(c.handledBy) !== Number(adminId) || c.personal) continue;
       await this.returnToBot(c, { by: by ?? adminId, resume: true });
       resume.push(c.id);
     }
@@ -755,6 +832,7 @@ const methods = {
       "",
       "<b>Telegram Business (рекомендуется)</b>",
       `Подключите бота к своему аккаунту: Настройки → Telegram для бизнеса → Чат-боты → @${esc(this.me?.username || "бот")}. Тогда бот отвечает клиентам в ваших личных чатах, а сообщения, на которые он не ответил, <b>остаются непрочитанными</b>. Ответите сами — бот в этом чате замолчит.`,
+      "<b>Режим секретаря</b> (Настройки → «Режим секретаря»): в ваших личных чатах бот пишет от первого лица, как вы сами, и вашим именем. Сообщения знакомых по личному делу он не трогает: не отвечает, оставляет непрочитанными и сообщает вам.",
       "",
       "<b>Настройки точки</b>: ссылка на Яндекс.Карты или 2ГИС, правки словами или фото прайса, заметки-«знания».",
     ].join("\n");
@@ -905,6 +983,9 @@ const methods = {
           if (this.busy.has(conv.id)) return answer(BOT_BUSY);
           // Его обычные сообщения шли этому клиенту, а настройка точки не закрыта — дальше они пойдут в неё
           const toSetup = Boolean(a?.mode) && this.dialogFocus(a) === conv.id;
+          // Секретарь решил, что администратору пишут по личному, а тот вернул чат боту: значит, это клиент,
+          // и больше секретарь так не решит (App.secretaryOf, confirmed)
+          if (conv.personal) conv.clientConfirmed = true;
           // Возврат — сразу за проверкой, не дожидаясь ответа на нажатие (returnToBot меняет состояние до первого
           // await): иначе в этот зазор успел бы начаться проход бота, и возврат стёр бы уже его передачу мастеру.
           const back = this.returnToBot(conv, { by: uid, resume: true });
@@ -1024,7 +1105,8 @@ const methods = {
         case "close":
           conv.session = { ...(conv.session || {}), closed: true };
           conv.unsent = null; // недосланное в завершённый диалог бот не досылает, даже если уже взялся («Бот, попробуй ещё»)
-          if (conv.status !== "bot") await this.returnToBot(conv, { by: uid });
+          // Личный чат администратора боту не возвращаем: там он молчит и дальше
+          if (conv.status !== "bot" && !conv.personal) await this.returnToBot(conv, { by: uid });
           this.save();
           await answer("Диалог завершён");
           return this.showChat(uid, conv.id, cq);

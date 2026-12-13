@@ -11,7 +11,7 @@ const { extract2gisUrl, parseFirmId, fetch2gisCard, chromeVersion } = require(".
 const { findMapLink, mapOf } = require("../bot/maps");
 const dgis = require("./2gis-pages");
 const { reviewShop, collectChecks, checkLines } = require("../bot/review");
-const { buildMessages, replyIndex, stablePrompt, dynamicPrompt } = require("../bot/assistant");
+const { buildMessages, replyIndex, stablePrompt, dynamicPrompt, REPLY_SCHEMA, SECRETARY_SCHEMA } = require("../bot/assistant");
 const { Store } = require("../bot/store");
 const { atMost } = require("../bot/util");
 const fs = require("fs");
@@ -627,6 +627,45 @@ test("подсказка для ИИ: личный Telegram мастера и н
   // Текст клиента в системную подсказку не попадает — только в переписку
   assert.doesNotMatch(redo, /Сколько стоит стрижка\?/);
   assert.doesNotMatch(redo, /1 800/);
+});
+
+test("подсказка для ИИ: режим секретаря — от первого лица, именем и в роде администратора; про ИИ не врёт; на личное не отвечает", () => {
+  const shop = shopFixture();
+  const plain = stablePrompt(shop);
+  const anna = stablePrompt(shop, { name: "Анна", gender: "f" });
+  const noName = stablePrompt(shop, { name: "", gender: "" });
+
+  // Обычный бот — онлайн-администратор точки; про личные сообщения он не знает
+  assert.match(plain, /^Ты — онлайн-администратор точки/);
+  assert.doesNotMatch(plain, /personal|Администратора зовут/);
+  assert.match(plain, /ни в мужском, ни в женском роде/);
+
+  assert.match(anna, /^Ты ведёшь переписку с клиентами точки «.+» в личном Telegram её администратора/);
+  assert.match(anna, /Пиши от первого лица, от имени администратора/);
+  assert.match(anna, /Администратора зовут Анна: этим именем и представляйся/);
+  assert.match(anna, /О себе пиши в женском роде: «записала»/);
+  assert.doesNotMatch(anna, /ни в мужском, ни в женском роде|Ты — онлайн-администратор|ты онлайн-помощник точки/);
+  assert.match(stablePrompt(shop, { name: "Олег", gender: "m" }), /О себе пиши в мужском роде: «записал»/);
+  assert.match(noName, /Имени администратора нет в настройках — не придумывай его/);
+  assert.match(noName, /ни в мужском, ни в женском роде/);
+  // Сам об ИИ не говорит, но на прямой вопрос «вы бот?» не отрицает; модель и сервис не называет
+  assert.match(anna, /Сам не говори, что за тебя отвечает ИИ\. Но если собеседник прямо и всерьёз спрашивает, отвечает ли ему человек или бот, не отрицай/);
+  assert.match(anna, /Никогда не называй модель/);
+  // Личное сообщение — без ответа и с отметкой personal
+  assert.match(anna, /personal = true, reply и hold пустые, handoff = false/);
+  assert.match(anna, /reply, confidence, handoff, handoff_reason, hold, personal/);
+  // Правила ответа и данные точки — те же
+  assert.equal(anna.split("Данные точки:")[1], plain.split("Данные точки:")[1]);
+  assert.match(anna, /Обычно одно-два коротких предложения\./);
+  assert.deepEqual(SECRETARY_SCHEMA.required, [...REPLY_SCHEMA.required, "personal"]);
+  assert.equal(SECRETARY_SCHEMA.properties.personal.type, "boolean");
+
+  // В переписке: «уточню» — от первого лица; «это клиент» — только когда так сказал сам администратор
+  const conv = promptConv([{ role: "client", text: "Сколько стоит стрижка?", seq: 1, at: NOW - 1000 }], { kind: "business" });
+  const sec = dyn(conv, { persona: { name: "Анна", gender: "f", confirmed: false } });
+  assert.match(sec, /В hold тоже пиши от первого лица/);
+  assert.doesNotMatch(sec, /личном Telegram мастера|Этот собеседник — клиент/);
+  assert.match(dyn(conv, { persona: { name: "Анна", gender: "f", confirmed: true } }), /Этот собеседник — клиент: так сказал сам администратор, поэтому personal = false\./);
 });
 
 test("история для ИИ: «уточню» посреди вопросов остаётся на своём месте, а в самом конце — убирается", () => {

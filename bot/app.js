@@ -387,6 +387,57 @@ class App {
     return conv.kind === "direct" && Number(conv.chatId) === Number(adminId);
   }
 
+  // Режим секретаря: бот подключён к личному Telegram администратора (Business), и тот включил «отвечать от моего
+  // имени» (console.js, showSecretary). Тогда ИИ пишет от первого лица — именем и в роде администратора, — а на личные
+  // сообщения не отвечает (assistant.js). null — режим выключен или это не его личный чат.
+  secretaryOf(conv) {
+    if (conv.kind !== "business") return null;
+    const conn = this.conn(conv);
+    const s = conn ? this.state.admins[conn.userId]?.secretary : null;
+    if (!s?.on) return null;
+    return { name: s.name || "", gender: s.gender || "", confirmed: Boolean(conv.clientConfirmed) };
+  }
+
+  // Подключение Telegram Business этого мастера (последнее рабочее)
+  businessConnOf(adminId) {
+    return (
+      Object.values(this.state.businessConnections)
+        .filter((c) => Number(c.userId) === Number(adminId) && c.allowed && c.enabled !== false)
+        .sort((a, b) => (b.at || 0) - (a.at || 0))[0] || null
+    );
+  }
+
+  // Секретарь уже знает, что в этом чате пишет клиент: бот здесь отвечал или так сказал сам администратор
+  knownClient(conv) {
+    return Boolean(conv.clientConfirmed) || conv.messages.some((m) => m.role === "bot");
+  }
+
+  // Секретарю написали по личному делу (друг, родственник, коллега): бот в этом чате замолкает, как будто администратор
+  // взял диалог сам, — сообщения остаются непрочитанными, и ответит он сам. Такие чаты не видны в списках панели.
+  // Знает об этом только сам администратор: если это всё-таки клиент, кнопка вернёт чат боту (returnToBot).
+  // media — не ИИ решил, что это личное, а незнакомый собеседник прислал вложение, которое бот не разбирает.
+  async leavePersonal(conv, media = null) {
+    const conn = this.conn(conv);
+    await this.takeover(conv, conn?.userId ?? null, { quiet: true, relay: false });
+    conv.personal = true;
+    this.save();
+    this.log.info(`Разговор ${conv.id}: ${media ? `незнакомый собеседник прислал ${media}` : "пишут по личному"} — бот в нём не отвечает`);
+    const a = conn && this.state.admins[conn.userId];
+    if (!a || a.notify === false) return;
+    const last = this.clientMessagesSince(conv, -1).at(-1);
+    const quote = last ? `«${esc(truncate(oneLine(this.panelText(last)), 200))}»` : "";
+    const name = `<b>${esc(conv.client.name || "Собеседник")}</b>`;
+    await this.notifyAdmin(
+      a.id,
+      (media
+        ? `🔕 ${name}: ${quote}\nКлиент это или знакомый, бот не знает, а вложения он не разбирает.`
+        : `🔕 ${name} пишет вам, похоже, по личному делу${quote ? `: ${quote}` : ""}`) +
+        "\nБот в этом чате не отвечает и не отмечает сообщения прочитанными — ответьте сами.",
+      [[{ text: "🤖 Это клиент — пусть бот ответит", callback_data: `c:bot:${conv.id}` }]],
+      conv.id
+    );
+  }
+
   // Мастер пишет своей же точке как клиент. В одном боте ответить себе как мастер нельзя: панель и переписка — один
   // и тот же чат. С отдельным ботом панели можно: так и проверяют обе роли — пишут точке и отвечают себе из панели
   blockOwnChat(conv, adminId) {
@@ -592,6 +643,12 @@ class App {
         const odd = pending.find((m) => m.needsHuman);
         if (odd) {
           if (!(await flush(conv))) return;
+          // Секретарю прислали фото или голосовое, а клиент ли это, пока неизвестно: может, пишет друг. Тогда бот
+          // не пишет «посмотрю и скоро отвечу» и вложение коллегам не показывает — решит сам администратор
+          if (this.secretaryOf(conv) && !this.knownClient(conv)) {
+            await this.leavePersonal(conv, odd.needsHuman);
+            return;
+          }
           // Вложения — те же, что войдут в карточку: пока бот дописывал начатое, клиент мог прислать ещё
           const media = this.pendingClientMessages(conv).filter((m) => m.media);
           await toMaster(conv, { reason: `клиент прислал ${odd.needsHuman} — бот такое не разбирает`, hold: MEDIA_HOLD[odd.needsHuman] || "" });
@@ -612,7 +669,19 @@ class App {
         const seen = conv.msgCount;
         // Отвечать не обязательно, если бот перечитывает переписку после мастера или клиент только поставил реакцию
         const silentOk = Boolean(asked.length) || pending.every((m) => m.reaction);
-        const result = await generateReply({ llm: this.llm, cfg: this.cfg, state: this.state, shop: this.shop, conv, draft, recheck: Boolean(asked.length), silentOk, now: this.now(), log: this.log });
+        const result = await generateReply({
+          llm: this.llm,
+          cfg: this.cfg,
+          state: this.state,
+          shop: this.shop,
+          conv,
+          draft,
+          recheck: Boolean(asked.length),
+          silentOk,
+          persona: this.secretaryOf(conv),
+          now: this.now(),
+          log: this.log,
+        });
         for (const ef of result.effects) await this.onEffect(conv, ef);
         this.save();
         if (!this.botLeads(conv)) return; // мастер перехватил, пока ИИ думал
@@ -626,6 +695,13 @@ class App {
           // Новый ответ заменяет прежний черновик. Не ответил (сбой, нужен мастер) — прежний остаётся.
           if (result.kind === "reply") draft = { text: result.text, after: seen };
           continue;
+        }
+
+        if (result.kind === "personal") {
+          // Секретарю пишут по личному: бот уходит из чата молча. Начатый ответ тоже не уходит — его писали,
+          // принимая собеседника за клиента.
+          await this.leavePersonal(conv);
+          return;
         }
 
         if (result.kind === "silent") {
@@ -947,6 +1023,9 @@ class App {
   // недосланного сам написал клиенту или диалог завершили, оно больше не нужно.
   // Сам проход бота запускает тот, кто вернул диалог.
   async returnToBot(conv, { by = null, resume = false } = {}) {
+    // Чат снова ведёт бот, хоть секретарь и решил, что пишут по личному (leavePersonal): решит заново. Сказал
+    // администратор, что это клиент («Вернуть боту»), — больше так не решит (console.js, clientConfirmed)
+    conv.personal = false;
     const taken = conv.status === "admin" ? conv.takenHandoff : null;
     // Что мастер написал клиенту с тех пор, как бот его позвал
     const answer = !taken
@@ -1056,6 +1135,7 @@ class App {
       enabled: bc.is_enabled !== false,
       allowed,
       name: userName(bc.user),
+      firstName: bc.user.first_name || "", // имя секретаря по умолчанию (console.js, secretaryName)
       at: this.now(),
     };
     this.save();
@@ -1069,13 +1149,26 @@ class App {
     if (!r.can_reply) notes.push("⚠️ Нет права «Отвечать на сообщения» — без него бот не сможет писать клиентам.");
     if (!r.can_read_messages)
       notes.push("ℹ️ Нет права «Отмечать сообщения прочитанными» — бот будет отвечать, но сообщения останутся непрочитанными до вашего ответа.");
-    return say(
+    // Режим секретаря: при первом подключении экран с ним придёт следом, дальше — только напоминание, где он
+    const a = this.admin(uid);
+    const first = !a.secretary;
+    const sec = this.secretaryOfAdmin(a); // имя по умолчанию — из Telegram
+    this.save();
+    const mode = first
+      ? ""
+      : sec.on
+        ? `🗣 Режим секретаря включён: бот пишет как вы сами, от первого лица${sec.name ? ` и именем «${esc(sec.name)}»` : ""}, а на личные сообщения не отвечает. Изменить — /settings → «Режим секретаря».`
+        : "🗣 Чтобы бот писал как вы сами — от первого лица и вашим именем, — включите режим секретаря: /settings → «Режим секретаря».";
+    await say(
       `✅ <b>Бот подключён к вашему Telegram.</b>\nТеперь он отвечает клиентам в ваших личных чатах от вашего имени.\n\n` +
         `• Если бот не знает ответа, он пишет клиенту, что уточнит и скоро ответит, и зовёт вас.\n` +
         `• Если случилась ошибка, бот <b>не читает</b> сообщение и молча зовёт вас — непрочитанный чат будет у вас в списке, как обычно.\n` +
         `• Ответите клиенту сами — бот в этом чате замолчит, пока вы не вернёте его кнопкой.\n` +
+        (mode ? `\n${mode}\n` : "") +
         (notes.length ? `\n${notes.join("\n")}` : "")
     );
+    // Экран — в панели мастера (там же, где настройки точки): с отдельным ботом панели — в нём
+    if (first) await this.showSecretary(uid).catch((e) => this.log.warn("Режим секретаря:", e.message));
   }
 
   async onBusinessMessage(msg) {
