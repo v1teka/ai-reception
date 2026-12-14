@@ -1088,3 +1088,62 @@ test("Telegram Business у владельца двух заведений: по�
   assert.equal(app.state.businessConnections.bcV, undefined);
   assert.match(lastFrom(OWNER, "main-token"), /^🏪 <b>Демо-барбершоп «Бритва»<\/b>\n✅ <b>Бот подключён/);
 });
+
+test("Telegram Business у владельцев точек: приглашение закрепляет за человеком заведение — бот отвечает его клиентам от его имени, в каком порядке ни подключай", async () => {
+  const p = await makePlatform({ adminBot: true });
+  const { app } = await createByUrl(p);
+  const demo = p.apps.get("v1");
+  const connect = (uid, name, id) =>
+    p.handleShared({
+      update_id: ++upd,
+      business_connection: { id, user: user(uid, name), user_chat_id: uid, date: 1000, rights: { can_reply: true, can_read_messages: true }, is_enabled: true },
+    });
+  const clientWrites = (connId, chat, text) =>
+    p.handleShared({
+      update_id: ++upd,
+      business_message: { business_connection_id: connId, message_id: ++upd, chat: { id: chat, type: "private", first_name: "Анна" }, from: user(chat, "Анна"), date: 0, text },
+    });
+  const accept = async (invite, uid, name) => {
+    await says(p, uid, `/start ${invite.split("start=")[1]}`, { source: "console", name });
+    await p.idle();
+  };
+
+  // Ольга подключила «Ваш мастер» как секретаря, ещё не открыв приглашение: бот не знает, от какой точки отвечать, и молчит
+  await connect(820, "Ольга", "bcO");
+  assert.match(lastFrom(820, "main-token"), /^Бот подключён к вашему Telegram, но пока молчит: вы ещё не администратор ни одной точки в нём/);
+  assert.equal(p.state.business.bcO, "v1");
+  assert.equal(demo.state.businessConnections.bcO.allowed, false);
+  await clientWrites("bcO", 821, "Здравствуйте, есть время завтра?");
+  await p.idle();
+  assert.equal(an.requests.length, 1, "только разбор карточки при создании заведения");
+  assert.equal(tg.of("sendMessage", (q) => q.chat_id === 821).length, 0, "за «Бритву» бот не ответил");
+
+  // Открыла приглашение — подключение само переехало в её точку: переподключать не нужно
+  await accept(p.adminInvite(app.venueId, OWNER), 820, "Ольга");
+  const welcome = tg.of("sendMessage", (q) => q.chat_id === 820 && /Добро пожаловать/.test(q.text)).at(-1);
+  assert.equal(welcome.token, "admin-token");
+  assert.doesNotMatch(welcome.params.text, /Ответы в вашем Telegram/, "уже подключила — как подключить, не объясняем");
+  assert.equal(p.state.business.bcO, app.venueId);
+  assert.equal(app.state.businessConnections.bcO.allowed, true);
+  assert.equal(demo.state.businessConnections.bcO, undefined);
+  assert.match(lastFrom(820, "main-token"), /^✅ <b>Бот подключён к вашему Telegram\.<\/b>/, "одна точка — без названия и «как сменить»");
+  assert.match(lastFrom(820, "admin-token"), /🗣 <b>Режим секретаря<\/b> · выключен[\s\S]*👤 Имя: <b>Ольга<\/b>/);
+
+  // Включила режим секретаря — клиентам в её личке бот отвечает от её имени, за её точку
+  await press(p, 820, `${app.venueId}|s:secon`, { source: "console" });
+  an.respond = () => final({ reply: "Здравствуйте! Завтра есть 12:00 и 16:00.", confidence: 0.95, handoff: false, handoff_reason: "", hold: "", personal: false });
+  await clientWrites("bcO", 821, "А на завтра запишете?");
+  await p.idle();
+  const sys = an.requests.at(-1).body.system[0].text;
+  assert.match(sys, /^Ты ведёшь переписку с клиентами точки «Барбершоп Тест» в личном Telegram её администратора/);
+  assert.match(sys, /Администратора зовут Ольга/);
+  assert.equal(tg.of("sendMessage", (q) => q.business_connection_id === "bcO" && q.chat_id === 821).at(-1)?.params.text, "Здравствуйте! Завтра есть 12:00 и 16:00.");
+
+  // Ирина — в обычном порядке: приглашение подсказывает, какого бота подключить; подключение — сразу в её точку
+  await accept(p.adminInvite(app.venueId, OWNER), 822, "Ирина");
+  assert.match(lastFrom(822, "admin-token"), /📱 <b>Ответы в вашем Telegram:<\/b> чтобы бот отвечал и клиентам, которые пишут вам в личные сообщения, — от вашего имени, — подключите @test_bot к своему аккаунту/);
+  await connect(822, "Ирина", "bcI");
+  assert.equal(p.state.business.bcI, app.venueId);
+  assert.equal(app.state.businessConnections.bcI.allowed, true);
+  assert.match(lastFrom(822, "main-token"), /^✅ <b>Бот подключён к вашему Telegram\.<\/b>/);
+});

@@ -1130,26 +1130,61 @@ class App {
 
   async onBusinessConnection(bc) {
     const uid = bc.user.id;
-    const allowed = Boolean(this.role(uid));
-    this.state.businessConnections[bc.id] = {
+    const rec = (this.state.businessConnections[bc.id] = {
       id: bc.id,
       userId: uid,
       userChatId: bc.user_chat_id,
       rights: bc.rights || {},
       enabled: bc.is_enabled !== false,
-      allowed,
+      allowed: Boolean(this.role(uid)),
       name: userName(bc.user),
       firstName: bc.user.first_name || "", // имя секретаря по умолчанию (console.js, secretaryName)
       date: bc.date ?? null, // когда мастер подключил бота: по ней платформа узнаёт то же подключение (routeBusinessConnection)
       at: this.now(),
-    };
+    });
     this.save();
-    const say = (t) => this.api.sendMessage(bc.user_chat_id, t, { parse_mode: "HTML" }).catch((e) => this.log.warn(e.message));
-    if (bc.is_enabled === false) return say("Бот отключён от вашего аккаунта. Клиентам он больше не отвечает.");
-    if (!allowed) {
-      return say("Этот бот уже работает для другой точки, поэтому подключение не активно. Чтобы подключить свою, попросите у владельца ссылку-приглашение.");
+    if (!rec.enabled) return this.tellBusiness(rec, "Бот отключён от вашего аккаунта. Клиентам он больше не отвечает.");
+    if (!rec.allowed) {
+      // Подключил не мастер точки. Станет мастером (откроет приглашение) — подключение заработает само (adoptBusiness)
+      return this.tellBusiness(
+        rec,
+        this.platform?.isShared(this)
+          ? "Бот подключён к вашему Telegram, но пока молчит: вы ещё не администратор ни одной точки в нём, и он не знает, от какой точки отвечать вашим клиентам. Откройте ссылку-приглашение администратора, которую вам дали, — бот начнёт отвечать сам, подключать его заново не нужно."
+          : "Этот бот уже работает для другой точки, поэтому подключение не активно. Чтобы подключить свою, попросите у владельца ссылку-приглашение."
+      );
     }
-    const r = bc.rights || {};
+    return this.greetBusiness(rec);
+  }
+
+  // Сообщение тому, кто подключил бота к своему Telegram, — в его чат с этим ботом
+  tellBusiness(rec, text) {
+    return this.api.sendMessage(rec.userChatId, text, { parse_mode: "HTML" }).catch((e) => this.log.warn(e.message));
+  }
+
+  // Неактивные подключения Telegram Business этого человека: он подключил бота, ещё не будучи мастером точки
+  idleBusiness(uid) {
+    return Object.values(this.state.businessConnections).filter((c) => Number(c.userId) === Number(uid) && !c.allowed && c.enabled !== false);
+  }
+
+  // Человек подключил бота к своему Telegram раньше, чем стал мастером этой точки: подключение лежит неактивным —
+  // здесь или, если заведений несколько, в другом (Platform.takeIdleBusiness). Теперь оно работает на эту точку:
+  // бот начинает отвечать его клиентам сам, переподключать не нужно.
+  async adoptBusiness(uid) {
+    if (!this.role(uid)) return;
+    const idle = this.platform?.isShared(this) ? this.platform.takeIdleBusiness(this, uid) : this.idleBusiness(uid);
+    for (const rec of idle) {
+      const on = (this.state.businessConnections[rec.id] = { ...rec, allowed: true, at: this.now() });
+      this.save();
+      this.log.info(`Telegram Business ${rec.id}: ${rec.name} стал мастером — подключение работает на эту точку`);
+      await this.greetBusiness(on);
+    }
+  }
+
+  // Подключение Telegram Business работает на эту точку: что бот теперь делает и чего ему не хватает. При первом
+  // подключении следом — экран режима секретаря.
+  async greetBusiness(rec) {
+    const uid = rec.userId;
+    const r = rec.rights || {};
     const notes = [];
     if (!r.can_reply) notes.push("⚠️ Нет права «Отвечать на сообщения» — без него бот не сможет писать клиентам.");
     if (!r.can_read_messages)
@@ -1168,7 +1203,8 @@ class App {
     // перенести его в другое (Platform.routeBusinessConnection)
     const many = Boolean(this.platform?.isShared(this)) && this.platform.staffVenues(uid).length > 1;
     const where = many ? `🏪 <b>${esc(this.shop.name || "Заведение")}</b>\n` : "";
-    await say(
+    await this.tellBusiness(
+      rec,
       where +
         `✅ <b>Бот подключён к вашему Telegram.</b>\nТеперь он отвечает клиентам в ваших личных чатах от вашего имени.\n\n` +
         `• Если бот не знает ответа, он пишет клиенту, что уточнит и скоро ответит, и зовёт вас.\n` +

@@ -627,6 +627,8 @@ class Platform {
       .sendHtml(Number(userId), `👤 Вас назначили мастером <b>${esc(app.shop.name || "точки")}</b>. Откройте /panel — там переписки с клиентами, записи и настройки точки.`)
       .then(() => true)
       .catch(() => false);
+    // Он уже подключил бота к своему Telegram — теперь подключение работает на это заведение
+    await app.adoptBusiness(Number(userId)).catch((e) => this.log.warn("Telegram Business нового мастера:", e.message));
     return { told };
   }
 
@@ -949,6 +951,25 @@ class Platform {
     }
     this.save();
     return app.handleUpdate(u, source);
+  }
+
+  // Подключения Telegram Business, которые человек сделал, ещё не будучи мастером ни одного заведения: они лежат
+  // неактивными там, куда их отправила routeBusinessConnection. Забрать в заведение app (App.adoptBusiness): из
+  // прежнего они уходят, сообщения по ним теперь идут в app. → записи подключений
+  takeIdleBusiness(app, uid) {
+    const out = [];
+    for (const other of this.sharedApps()) {
+      for (const rec of other.idleBusiness(uid)) {
+        if (other !== app) {
+          delete other.state.businessConnections[rec.id];
+          other.save();
+        }
+        this.state.business[rec.id] = app.venueId;
+        out.push(rec);
+      }
+    }
+    if (out.length) this.save();
+    return out;
   }
 
   async routeBusinessMessage(u, source) {
