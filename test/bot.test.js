@@ -5908,3 +5908,26 @@ test("Business: бота панели к Telegram не подключают — 
   await app.handleUpdate({ update_id: upd++, business_connection: { ...bc, is_enabled: false } }, "console");
   assert.equal(tg.calls.length, before);
 });
+
+test("Business: подключил бота раньше, чем принял приглашение, — после приглашения подключение работает само", async () => {
+  const app = await makeApp();
+  await app.handleUpdate({
+    update_id: upd++,
+    business_connection: { id: "bcL", user: user(830, "Лена"), user_chat_id: 830, date: 0, rights: { can_reply: true, can_read_messages: true }, is_enabled: true },
+  });
+  assert.match(tg.sentTo(830).at(-1).params.text, /другой точки/);
+  assert.equal(app.state.businessConnections.bcL.allowed, false);
+
+  await press(app, "m:invite");
+  const code = tg.sentTo(OWNER).at(-1).params.text.match(/start=adm_([\w-]+)/)[1];
+  await app.handleUpdate({ update_id: upd++, message: { message_id: upd, chat: { id: 830, type: "private" }, from: user(830, "Лена"), date: 0, text: `/start adm_${code}` } });
+  await app.idle();
+  assert.equal(app.role(830), "admin");
+  assert.equal(app.state.businessConnections.bcL.allowed, true);
+  assert.ok(texts(830).some((t) => /Бот подключён к вашему Telegram/.test(t)));
+
+  an.respond = () => confident("Здравствуйте! Чем помочь?");
+  await bizSays(app, 831, "Здравствуйте", { connId: "bcL" });
+  await app.idle();
+  assert.deepEqual(texts(831), ["Здравствуйте! Чем помочь?"]);
+});
