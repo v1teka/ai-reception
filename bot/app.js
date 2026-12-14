@@ -234,6 +234,10 @@ class App {
   // ---------- маршрутизация ----------
 
   async handleUpdate(u, source = "main") {
+    // Бот панели клиентам не пишет: Telegram Business подключают к боту, которому пишут клиенты
+    if (source === "console" && (u.business_connection || u.business_message)) {
+      return u.business_connection ? this.refuseBusiness(u.business_connection) : undefined;
+    }
     if (u.business_connection) return this.onBusinessConnection(u.business_connection);
     if (u.business_message) return this.onBusinessMessage(u.business_message);
     if (u.callback_query) return this.onCallback(u.callback_query, source);
@@ -1136,6 +1140,7 @@ class App {
       allowed,
       name: userName(bc.user),
       firstName: bc.user.first_name || "", // имя секретаря по умолчанию (console.js, secretaryName)
+      date: bc.date ?? null, // когда мастер подключил бота: по ней платформа узнаёт то же подключение (routeBusinessConnection)
       at: this.now(),
     };
     this.save();
@@ -1159,16 +1164,36 @@ class App {
       : sec.on
         ? `🗣 Режим секретаря включён: бот пишет как вы сами, от первого лица${sec.name ? ` и именем «${esc(sec.name)}»` : ""}, а на личные сообщения не отвечает. Изменить — /settings → «Режим секретаря».`
         : "🗣 Чтобы бот писал как вы сами — от первого лица и вашим именем, — включите режим секретаря: /settings → «Режим секретаря».";
+    // Мастер (или владелец) нескольких заведений общего бота: какому из них досталось подключение и как
+    // перенести его в другое (Platform.routeBusinessConnection)
+    const many = Boolean(this.platform?.isShared(this)) && this.platform.staffVenues(uid).length > 1;
+    const where = many ? `🏪 <b>${esc(this.shop.name || "Заведение")}</b>\n` : "";
     await say(
-      `✅ <b>Бот подключён к вашему Telegram.</b>\nТеперь он отвечает клиентам в ваших личных чатах от вашего имени.\n\n` +
+      where +
+        `✅ <b>Бот подключён к вашему Telegram.</b>\nТеперь он отвечает клиентам в ваших личных чатах от вашего имени.\n\n` +
         `• Если бот не знает ответа, он пишет клиенту, что уточнит и скоро ответит, и зовёт вас.\n` +
         `• Если случилась ошибка, бот <b>не читает</b> сообщение и молча зовёт вас — непрочитанный чат будет у вас в списке, как обычно.\n` +
         `• Ответите клиенту сами — бот в этом чате замолчит, пока вы не вернёте его кнопкой.\n` +
+        (where
+          ? `\n🏪 Клиентам бот отвечает от точки «${esc(this.shop.name || "Заведение")}» — той, чью панель вы открывали последней. Нужна другая — откройте её панель, а в Telegram отключите бота и подключите снова.\n`
+          : "") +
         (mode ? `\n${mode}\n` : "") +
         (notes.length ? `\n${notes.join("\n")}` : "")
     );
     // Экран — в панели мастера (там же, где настройки точки): с отдельным ботом панели — в нём
     if (first) await this.showSecretary(uid).catch((e) => this.log.warn("Режим секретаря:", e.message));
+  }
+
+  // Мастер подключил к своему Telegram бот панели. Подключение Telegram примет, но клиентам отвечает другой бот,
+  // а чужим подключением он писать не может — ответы бы не уходили. Не запоминаем и говорим, кого подключить.
+  async refuseBusiness(bc) {
+    if (bc.is_enabled === false) return;
+    await this.consoleApi
+      .sendMessage(
+        bc.user_chat_id,
+        `Этот бот — только панель мастера: отвечать клиентам из вашего Telegram он не может. Подключите вместо него @${this.me.username} — бота, которому пишут клиенты (Настройки → Telegram для бизнеса → Чат-боты), а этого оттуда уберите.`
+      )
+      .catch((e) => this.log.warn("Бот панели в Telegram Business:", e.message));
   }
 
   async onBusinessMessage(msg) {

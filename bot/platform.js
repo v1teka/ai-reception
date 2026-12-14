@@ -604,6 +604,12 @@ class Platform {
     );
   }
 
+  // Заведения общего бота, где человек может вести клиентов (владелец платформы — во всех). Подключение его
+  // Telegram Business достаётся одному из них (routeBusinessConnection)
+  staffVenues(uid) {
+    return this.sharedApps().filter((a) => a.role(uid));
+  }
+
   // Заведения общего бота, где человек — мастер (не владелец платформы)
   adminVenues(uid) {
     return this.sharedApps().filter((a) => a.state.admins[uid] && a.role(uid) === "admin");
@@ -912,23 +918,41 @@ class Platform {
     if (app && this.isShared(app)) return app.handleUpdate(u, source);
   }
 
-  // Мастер подключил общий бот к своему Telegram (Business): подключение — к заведению, где он мастер
+  // Мастер подключил общий бот к своему Telegram (Business). Подключение живёт в одном заведении: новое — в том,
+  // чью панель мастер открывал последней (там он настраивал и режим секретаря), иначе — которому он пишет как
+  // клиент, где он мастер, основное. Поменяли права или отключили бота — подключение остаётся, где было.
+  // Отключили и подключили снова — снова к заведению из панели: так владелец нескольких переносит его в другое.
   async routeBusinessConnection(u, source) {
     const bc = u.business_connection;
     const uid = bc.user?.id;
+    const fallback = () => this.apps.get(this.state.defaultVenue) || this.sharedApps()[0];
+    // Подключили бот панели — заведение скажет, кого подключить вместо него (App.refuseBusiness); не запоминаем
+    if (source === "console") return (this.panelVenue(uid) || fallback())?.handleUpdate(u, source);
+    const was = this.apps.get(this.state.business[bc.id]);
+    const rec = was && this.isShared(was) ? was.state.businessConnections[bc.id] : null;
+    // То же подключение (Telegram прислал его снова: права, отключение) — по дате подключения
+    const same = rec && rec.enabled !== false && rec.date != null && rec.date === bc.date && was.role(uid);
     const cur = this.apps.get(this.userVenue(uid));
     const app =
+      (same || (rec && bc.is_enabled === false) ? was : null) ||
+      this.panelVenue(uid) ||
       (cur && this.isShared(cur) && cur.role(uid) ? cur : null) ||
       this.adminVenues(uid)[0] ||
-      this.apps.get(this.state.defaultVenue) ||
-      this.sharedApps()[0];
+      fallback();
     if (!app) return;
     this.state.business[bc.id] = app.venueId;
+    // Перенесли в другое заведение — в прежнем подключения больше нет: его панель не скажет «подключён»
+    for (const other of this.sharedApps()) {
+      if (other === app || !other.state.businessConnections[bc.id]) continue;
+      delete other.state.businessConnections[bc.id];
+      other.save();
+    }
     this.save();
     return app.handleUpdate(u, source);
   }
 
   async routeBusinessMessage(u, source) {
+    if (source === "console") return; // бот панели клиентам не отвечает (App.refuseBusiness)
     const msg = u.business_message;
     const id = this.state.business[msg.business_connection_id] || this.sharedApps().find((a) => a.state.businessConnections[msg.business_connection_id])?.venueId;
     const app = this.apps.get(id);
