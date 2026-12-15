@@ -653,7 +653,7 @@ test("подсказка для ИИ: режим секретаря — от п�
   assert.match(anna, /Никогда не называй модель/);
   // Личное сообщение — без ответа и с отметкой personal
   assert.match(anna, /personal = true, reply и hold пустые, handoff = false/);
-  assert.match(anna, /reply, confidence, handoff, handoff_reason, hold, personal/);
+  assert.match(anna, /reply, confidence, handoff, handoff_reason, hold, silent_handoff, personal/);
   // Правила ответа и данные точки — те же
   assert.equal(anna.split("Данные точки:")[1], plain.split("Данные точки:")[1]);
   assert.match(anna, /Обычно одно-два коротких предложения\./);
@@ -666,6 +666,32 @@ test("подсказка для ИИ: режим секретаря — от п�
   assert.match(sec, /В hold тоже пиши от первого лица/);
   assert.doesNotMatch(sec, /личном Telegram мастера|Этот собеседник — клиент/);
   assert.match(dyn(conv, { persona: { name: "Анна", gender: "f", confirmed: true } }), /Этот собеседник — клиент: так сказал сам администратор, поэтому personal = false\./);
+});
+
+test("подсказка для ИИ: нетипичное сообщение — мастеру молча, и пока оно ждёт мастера, бот о нём молчит", () => {
+  const plain = stablePrompt(shopFixture());
+  assert.match(plain, /- сообщение непонятное или нетипичное \(о нём — ниже\)\./);
+  assert.match(plain, /Нетипичное сообщение — исключение: на него клиенту не пиши ничего, даже «уточню»\./);
+  assert.match(plain, /человек пишет не как клиент — предлагает сотрудничество, работу, рекламу или товары, требует денег, угрожает\. Тогда silent_handoff = true, handoff = true, hold пустой/);
+  assert.match(plain, /Сомневаешься, обычный ли это вопрос клиента, — тоже молчи\./);
+  // Обычные случаи, когда зовут мастера, — по-прежнему с «уточню»; на шутку и ворчание бот отвечает сам
+  assert.match(plain, /в hold — что клиент получит прямо сейчас, чтобы не ждать в тишине/);
+  assert.match(plain, /Шутка, вопрос не по теме, ворчание или жалоба клиента — не нетипичное/);
+  assert.match(plain, /JSON по схеме: reply, confidence, handoff, handoff_reason, hold, silent_handoff\./);
+  assert.match(stablePrompt(shopFixture(), { name: "Анна", gender: "f" }), /Нетипичное сообщение — исключение/);
+  assert.ok(REPLY_SCHEMA.required.includes("silent_handoff"));
+  assert.equal(REPLY_SCHEMA.properties.silent_handoff.type, "boolean");
+  assert.ok(SECRETARY_SCHEMA.required.includes("silent_handoff"));
+
+  // Пока карточка ждёт мастера: передал молча — молчи и о том, о чём переспрашивают; обещал «уточню» — как раньше
+  const messages = [{ role: "client", text: "Размещаем рекламу салонов, интересно?", seq: 1, at: NOW - 1000 }];
+  const waiting = (handoff) => dyn(promptConv(messages, { status: "waiting", handoff: { reason: "реклама", from: 0, upTo: 1, ...handoff } }));
+  const silent = waiting({ silent: true });
+  assert.match(silent, /Мастеру ты молча передал нетипичное сообщение клиента[^\n]*Если клиент переспрашивает, торопит или продолжает ту же тему — тоже промолчи: silent_handoff = true\./);
+  assert.doesNotMatch(silent, /что уточняешь/);
+  const told = waiting({});
+  assert.match(told, /Мастеру ты передал вопрос клиента: [^\n]*коротко скажи другими словами, что уточняешь/);
+  assert.doesNotMatch(told, /молча/);
 });
 
 test("история для ИИ: «уточню» посреди вопросов остаётся на своём месте, а в самом конце — убирается", () => {
