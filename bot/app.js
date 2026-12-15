@@ -737,10 +737,11 @@ class App {
             draft: withoutStart(result.draft || "", started),
             confidence: result.confidence,
             // ИИ не знает ответа — клиенту «уточню и скоро отвечу» (своими словами или стандартной фразой).
-            // Нет hold — ИИ отказался отвечать или ничего не написал: тогда молчим.
+            // Нет hold — ИИ отказался отвечать, ничего не написал или сообщение нетипичное: тогда молчим.
             hold: result.hold == null || promised ? "" : ownHold ? result.hold : HOLD_TEXT,
             own: ownHold,
             carried: ownHold ? draft : null, // не уйдёт «уточню» — начатое вернётся мастеру в черновик (см. handoff)
+            silent: Boolean(result.silent), // нетипичное сообщение: ИИ позвал мастера молча
           });
           return;
         }
@@ -887,7 +888,9 @@ class App {
   // lost — та часть черновика { text, after }, которую бот уже отправлял клиенту и не смог (см. returnToBot).
   // Вопрос уже ждёт мастера, а бот позвал его ещё раз (на новое тоже нужен мастер): карточка одна на оба вопроса —
   // вопрос, черновик и недосланное прежней карточки остаются, к ним добавляется новое.
-  async handoff(conv, { reason, draft = "", confidence = null, error = false, hold = "", own = false, draftAfter = null, carried = null, question = null, lost = null, from = null, sendFailed = false }) {
+  // silent — сообщение нетипичное, и ИИ позвал мастера молча: клиенту ничего не пишем (hold пустой), в карточке так
+  // и сказано, а пока она ждёт мастера, ИИ молчит и о том, о чём клиент переспрашивает (assistant.js, dynamicPrompt).
+  async handoff(conv, { reason, draft = "", confidence = null, error = false, hold = "", own = false, draftAfter = null, carried = null, question = null, lost = null, from = null, sendFailed = false, silent = false }) {
     this.cancelScheduled(conv.id);
     const prev = conv.status === "waiting" ? conv.handoff : null;
     const pending = this.pendingClientMessages(conv); // пока вопрос ждёт мастера — только то, что клиент написал после него
@@ -923,6 +926,8 @@ class App {
       v: (conv.handoffCount = (conv.handoffCount || 0) + 1), // кнопки старой карточки отличим от новой
       // Мастер нужен только потому, что ответ не ушёл: напишет клиент снова — бот попробует сам (см. processConv)
       sendFailed: sendFailed && (!prev || Boolean(prev.sendFailed)),
+      // Молча — только пока клиенту ни по одному вопросу этой карточки ничего не обещали
+      silent: silent && !holdText && (!prev || Boolean(prev.silent)),
       open,
     });
     this.save();
@@ -1208,6 +1213,7 @@ class App {
       where +
         `✅ <b>Бот подключён к вашему Telegram.</b>\nТеперь он отвечает клиентам в ваших личных чатах от вашего имени.\n\n` +
         `• Если бот не знает ответа, он пишет клиенту, что уточнит и скоро ответит, и зовёт вас.\n` +
+        `• На нетипичное сообщение бот клиенту не пишет ничего: оставляет его непрочитанным и зовёт вас.\n` +
         `• Если случилась ошибка, бот <b>не читает</b> сообщение и молча зовёт вас — непрочитанный чат будет у вас в списке, как обычно.\n` +
         `• Ответите клиенту сами — бот в этом чате замолчит, пока вы не вернёте его кнопкой.\n` +
         (where
@@ -1407,6 +1413,7 @@ class App {
     if (h.question) lines.push(`💬 «${esc(truncate(h.question, 700))}»`);
     lines.push(`⚠️ ${esc(h.reason)}`);
     if (h.hold) lines.push(`🕐 Клиенту пишу: «${esc(truncate(h.hold, 300))}»`);
+    else if (h.silent) lines.push("🤐 Клиенту ничего не пишу: сообщение нетипичное.");
     if (h.draft) lines.push(`📝 Черновик бота${h.open ? " — только на последний вопрос" : ""}: «${esc(truncate(h.draft, 700))}»`);
     // Последняя строка — как ответить. Если обычное сообщение мастера сейчас ушло бы не этому клиенту
     // (в незакрытую настройку точки или другому клиенту), говорим об этом прямо в карточке

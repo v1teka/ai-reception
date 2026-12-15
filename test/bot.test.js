@@ -5931,3 +5931,59 @@ test("Business: подключил бота раньше, чем принял п
   await app.idle();
   assert.deepEqual(texts(831), ["Здравствуйте! Чем помочь?"]);
 });
+
+// ---------- нетипичное сообщение: мастеру — молча ----------
+
+// ИИ решил, что сообщение нетипичное, и зовёт мастера молча. hold он мог и написать — бот его не отправит
+const silentHandoff = (reason, hold = "") => final({ reply: "", confidence: 0.9, handoff: true, handoff_reason: reason, hold, silent_handoff: true });
+
+test("нетипичное сообщение: клиенту ни слова и ни «печатает», сообщение непрочитано, мастеру — карточка; переспросил — снова молчит, на обычный вопрос бот отвечает", async () => {
+  const app = await makeApp();
+  await bizConnect(app);
+  an.respond = () => silentHandoff("предлагают рекламу в пабликах", "Уточню и скоро отвечу");
+  await bizSays(app, 840, "Добрый день! Размещаем рекламу салонов в городских пабликах, 3000 ₽ за пост. Интересно?");
+  await app.idle();
+  const conv = lastConv(app);
+  assert.deepEqual(texts(840), [], "даже «уточню», которое написал ИИ, не ушло");
+  assert.equal(typingCalls(840), 0);
+  assert.equal(tg.of("readBusinessMessage").length, 0);
+  assert.equal(conv.status, "waiting");
+  assert.equal(conv.handoff.silent, true);
+  const first = cards().at(-1).params.text;
+  assert.match(first, /⚠️ предлагают рекламу в пабликах\n🤐 Клиенту ничего не пишу: сообщение нетипичное\./);
+  assert.doesNotMatch(first, /Клиенту пишу/);
+  assert.match(first, /Сообщение осталось непрочитанным — можно ответить прямо в своём Telegram\./);
+  assert.ok(an.requests[0].body.output_config.format.schema.required.includes("silent_handoff"));
+
+  // Переспрашивает о том же: ИИ знает, что передал молча, и снова молчит, а вопрос дописан в карточку
+  an.respond = () => silentHandoff("торопит с ответом про рекламу");
+  await bizSays(app, 840, "Ну так что?");
+  await app.idle();
+  assert.match(an.requests.at(-1).body.system[1].text, /Мастеру ты молча передал нетипичное сообщение клиента/);
+  assert.deepEqual(texts(840), []);
+  assert.equal(conv.handoff.silent, true);
+  assert.equal(cards().length, 2);
+  assert.match(cards().at(-1).params.text, /Интересно\?\nНу так что\?»/);
+
+  // Обычный вопрос — бот отвечает сам, а нетипичное по-прежнему ждёт мастера
+  an.respond = () => confident("Мужская стрижка — 1 800 ₽.");
+  await bizSays(app, 840, "А стрижка у вас сколько стоит?");
+  await app.idle();
+  assert.deepEqual(texts(840), ["Мужская стрижка — 1 800 ₽."]);
+  assert.equal(conv.status, "waiting");
+});
+
+test("нетипичное в чате с ботом: клиенту ничего, мастеру — карточка; ответил реплаем — ответ ушёл клиенту", async () => {
+  const app = await makeApp();
+  an.respond = () => silentHandoff("непонятно, чего хочет: просит забрать у него старые кресла");
+  await clientSays(app, 841, "Отдам вам три парикмахерских кресла, заберёте завтра?");
+  await app.idle();
+  const conv = lastConv(app);
+  assert.deepEqual(texts(841), []);
+  assert.match(cards().at(-1).params.text, /🤐 Клиенту ничего не пишу: сообщение нетипичное\.\n<i>Ответьте реплаем на это сообщение — я передам клиенту\.<\/i>/);
+  const ref = Object.entries(app.state.consoleRefs).find(([, v]) => v === conv.id)[0].split(":")[1];
+  await adminSays(app, "Спасибо, кресла не нужны.", "main", { reply_to_message: { message_id: Number(ref) } });
+  await app.idle();
+  assert.deepEqual(texts(841), ["Спасибо, кресла не нужны."]);
+  assert.equal(conv.status, "admin");
+});
