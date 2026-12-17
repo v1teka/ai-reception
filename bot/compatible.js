@@ -41,6 +41,7 @@ class CompatibleLlm {
     const body = { model, max_tokens };
     const headers = { "Content-Type": "application/json" };
     if (chat) {
+      if (this.cfg.reasoningEffort) body.reasoning_effort = this.cfg.reasoningEffort;
       if (this.cfg.completionLimit) {
         body.max_completion_tokens = max_tokens;
         delete body.max_tokens;

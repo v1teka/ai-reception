@@ -36,6 +36,7 @@ function loadConfig(env = process.env) {
     adminIds: ids(env.ADMIN_IDS),
 
     apiType, apiKey, endpoint,
+    reasoningEffort: env.LLM_REASONING_EFFORT?.trim(),
     completionLimit: env.LLM_TOKEN_PARAM === "max_completion_tokens",
     structured: !off(env.LLM_STRUCTURED_OUTPUT),
     anthropicApiKey: env.ANTHROPIC_API_KEY || undefined,

@@ -9,7 +9,7 @@ const params = { system: "prompt", messages: [{ role: "user", content: "Своб
   tools: TOOLS, max_tokens: 512, output_config: { format: { type: "json_schema", schema: REPLY_SCHEMA } } };
 
 test("chat tool roundtrip keeps IDs and sends the selected model and schema", async t => {
-  const llm = new CompatibleLlm(loadConfig({ ...env, LLM_API_TYPE: "openai" }));
+  const llm = new CompatibleLlm(loadConfig({ ...env, LLM_API_TYPE: "openai", LLM_REASONING_EFFORT: "none", LLM_TOKEN_PARAM: "max_completion_tokens" }));
   const requests = [];
   t.mock.method(global, "fetch", async (url, opts) => {
     assert.equal(url, "http://localhost/gateway/v1/chat/completions");
@@ -26,6 +26,9 @@ test("chat tool roundtrip keeps IDs and sends the selected model and schema", as
     { role: "assistant", content: result.content },
     { role: "user", content: [{ type: "tool_result", tool_use_id: "c", content: "slots" }] }] });
   assert.equal(next.content[0].text, "ok");
+  assert.equal(requests[0].reasoning_effort, "none");
+  assert.equal(requests[0].max_completion_tokens, 512);
+  assert.equal(requests[0].max_tokens, undefined);
   assert.equal(requests[0].model, "custom");
   assert.deepEqual(requests[0].response_format.json_schema.schema, REPLY_SCHEMA);
   assert.equal(requests[1].messages.at(-2).tool_calls[0].id, "c");

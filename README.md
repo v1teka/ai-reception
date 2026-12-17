@@ -297,6 +297,7 @@ LLM_MODEL=your-model-id
 Если Chat Completions требует `max_completion_tokens` вместо `max_tokens`,
 задай `LLM_TOKEN_PARAM=max_completion_tokens`.
 
+Если модель запрещает инструменты в режиме рассуждений, задай `LLM_REASONING_EFFORT=none` для Chat Completions.
 Для работы с записями нужны вызовы функций (tools), для фото — поддержка изображений.
 Карточки на картах бот загружает сам, запасной способ через web_fetch отключён.
 Эти переменные относятся к Telegram и Авито. У веб-демо отдельная настройка.
