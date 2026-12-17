@@ -10,6 +10,21 @@ const ids = (v) =>
 const off = (v) => /^(0|off|false|no|нет)$/i.test(String(v || "").trim());
 
 function loadConfig(env = process.env) {
+  const apiType = env.LLM_API_TYPE?.trim().toLowerCase();
+  const apiKey = env.LLM_API_KEY?.trim();
+  const host = env.LLM_API_HOST?.trim();
+  let endpoint;
+  if (apiType || apiKey || host || env.LLM_MODEL) {
+    if (!["anthropic", "openai"].includes(apiType) || !host || !apiKey || !env.LLM_MODEL?.trim())
+      throw new Error("Нужны LLM_API_TYPE (openai/anthropic), LLM_API_HOST, LLM_API_KEY и LLM_MODEL");
+    const url = new URL(host);
+    if (!["https:", "http:"].includes(url.protocol) || url.username || url.password || url.hash)
+      throw new Error("Неверный LLM_API_HOST");
+    const suffix = apiType === "openai" ? "/chat/completions" : "/messages";
+    const path = url.pathname.replace(/\/+$/, "") || "/v1";
+    url.pathname = path.endsWith(suffix) ? path : path + suffix;
+    endpoint = url.href;
+  }
   const dataFile = env.DATA_FILE || path.join(env.DATA_DIR || path.join(__dirname, "..", "data"), "state.json");
   const dataDir = env.DATA_DIR || path.dirname(dataFile);
   return {
@@ -20,13 +35,16 @@ function loadConfig(env = process.env) {
     ownerIds: ids(env.OWNER_IDS),
     adminIds: ids(env.ADMIN_IDS),
 
+    apiType, apiKey, endpoint,
+    completionLimit: env.LLM_TOKEN_PARAM === "max_completion_tokens",
+    structured: !off(env.LLM_STRUCTURED_OUTPUT),
     anthropicApiKey: env.ANTHROPIC_API_KEY || undefined,
     anthropicBaseUrl: env.ANTHROPIC_BASE_URL || undefined,
-    model: env.ANTHROPIC_MODEL || "claude-opus-5-5",
+    model: apiType ? env.LLM_MODEL.trim() : env.ANTHROPIC_MODEL || "claude-opus-5-5",
     effort: env.ANTHROPIC_EFFORT || "high", // чат: качество ответа важнее скорости; low — быстрее и дешевле
     setupEffort: env.ANTHROPIC_SETUP_EFFORT || "medium", // разбор карточки и прайса
     fallbacks: !off(env.ANTHROPIC_FALLBACKS),
-    yandexWebFetch: !off(env.YANDEX_WEB_FETCH), // запасной путь импорта: ИИ сам открывает карточку (и Яндекс.Карт, и 2ГИС)
+    yandexWebFetch: !apiType && !off(env.YANDEX_WEB_FETCH), // запасной путь импорта: ИИ сам открывает карточку (и Яндекс.Карт, и 2ГИС)
 
     llmTimeoutMs: num(env.LLM_TIMEOUT_MS, 30000),
     setupTimeoutMs: num(env.SETUP_TIMEOUT_MS, 120000),

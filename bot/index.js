@@ -3,6 +3,7 @@
 require("./env").loadEnv();
 
 const { loadConfig } = require("./config");
+const { CompatibleLlm } = require("./compatible");
 const { Llm } = require("./llm");
 const { Platform } = require("./platform");
 const { startControl } = require("./control");
@@ -19,9 +20,11 @@ async function main() {
     console.error("Нужен TELEGRAM_BOT_TOKEN (получить у @BotFather). См. README.");
     process.exit(1);
   }
-  if (!cfg.anthropicApiKey) log.warn("ANTHROPIC_API_KEY не задан — ИИ не сможет отвечать, все сообщения уйдут мастеру.");
+  if (!cfg.apiType && !cfg.anthropicApiKey) log.warn("ANTHROPIC_API_KEY не задан — ИИ не сможет отвечать, все сообщения уйдут мастеру.");
 
-  const llm = new Llm({ apiKey: cfg.anthropicApiKey, baseURL: cfg.anthropicBaseUrl, model: cfg.model, fallbacks: cfg.fallbacks, log });
+  const llm = cfg.apiType
+    ? new CompatibleLlm(cfg)
+    : new Llm({ apiKey: cfg.anthropicApiKey, baseURL: cfg.anthropicBaseUrl, model: cfg.model, fallbacks: cfg.fallbacks, log });
   const platform = new Platform({ cfg, llm, log });
   await platform.init();
   await platform.startPolling();

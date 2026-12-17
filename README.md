@@ -272,6 +272,35 @@ echo "$TOKEN" | docker exec -i <контейнер> node bot/cli.js panelbot -  
 
 ## Настройки
 
+## Совместимый API для бота
+
+В файле `.env` укажи четыре параметра. Модель выбирается по идентификатору на твоём сервере.
+
+```dotenv
+LLM_API_TYPE=openai
+LLM_API_HOST=https://example.com/v1
+LLM_API_KEY=replace-me
+LLM_MODEL=your-model-id
+```
+
+| LLM_API_TYPE | Формат | Путь относительно LLM_API_HOST | Авторизация |
+|---|---|---|---|
+| `openai` | Chat Completions | `/chat/completions` | Bearer |
+| `anthropic` | Messages | `/messages` | x-api-key |
+
+У хоста без пути используется `/v1`. Можно задать другой базовый путь или полный URL,
+оканчивающийся на указанный путь метода. Запросы идут на выбранный сервер, без переключения
+на другого поставщика. Если убрать все четыре переменные, снова действует прежняя настройка Claude.
+
+По умолчанию бот передаёт JSON Schema. Если сервер не поддерживает её, задай
+`LLM_STRUCTURED_OUTPUT=false`, тогда бот включит схему в инструкцию модели.
+Если Chat Completions требует `max_completion_tokens` вместо `max_tokens`,
+задай `LLM_TOKEN_PARAM=max_completion_tokens`.
+
+Для работы с записями нужны вызовы функций (tools), для фото — поддержка изображений.
+Карточки на картах бот загружает сам, запасной способ через web_fetch отключён.
+Эти переменные относятся к Telegram и Авито. У веб-демо отдельная настройка.
+
 Основные переменные — в `.env.example`. Тонкая настройка: модель (`ANTHROPIC_MODEL`, по умолчанию `claude-opus-5-5`), вдумчивость ответа (`ANTHROPIC_EFFORT`, по умолчанию `high`; `low` — быстрее и дешевле), таймаут ИИ (`LLM_TIMEOUT_MS`), порог уверенности (`CONFIDENCE_THRESHOLD`), скорость «печатает…» (`TYPING_*`).
 
 ## Структура бота
