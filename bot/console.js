@@ -740,25 +740,29 @@ const methods = {
   },
 
   async acceptInvite(user, code, api) {
-    const inv = this.state.invites[code];
-    if (!inv || inv.usedBy || inv.expiresAt < this.now()) {
+    const inv = Object.hasOwn(this.state.invites, code) && this.state.invites[code];
+    if (!inv || inv.usedBy || inv.role !== "admin" || !Number.isFinite(inv.expiresAt) || inv.expiresAt < this.now()) {
       return api.sendMessage(user.id, "Ссылка-приглашение недействительна или уже использована. Попросите у владельца новую.");
     }
     inv.usedBy = user.id;
-    const a = this.ensureAdmin(user, inv.role || "admin");
+    const a = this.ensureAdmin(user, "admin");
+    // Применяем выбор до первого await: пока Telegram обновляет меню, пользователь
+    // уже может открыть другую точку или принять следующее приглашение.
+    const note = this.platform ? this.platform.onAdminJoined(this, user) : "";
     // Точку уже загрузили (например, владелец создал заведение по карточке с карт): мастер сразу видит
     // свои данные, а не просьбу прислать ссылку
     const ready = !this.shop.demo && Boolean(this.shop.name);
     if (!ready) this.startSetup(a, "await_yandex", { freshBase: true, pending: null });
     await this.setCommands().catch(() => {});
-    // Заведение передали своему мастеру: платформа может выключить владельцу уведомления о его клиентах
-    const note = this.platform ? this.platform.onAdminJoined(this, user) : "";
     for (const o of Object.values(this.state.admins).filter((x) => x.role === "owner" && Number(x.id) !== Number(user.id))) {
       await this.notifyAdmin(o.id, `👤 ${esc(userName(user))} принял приглашение и стал мастером.${note}`);
     }
     // Он уже подключил бота к своему Telegram (Business), ещё не будучи мастером: подключение заработает на эту точку
     // следом за приветствием (adoptBusiness) — объяснять, как подключить, не нужно
     const connected = (this.platform?.isShared(this) ? this.platform.sharedApps() : [this]).some((x) => x.idleBusiness(user.id).length);
+    const selected = this.platform && this.separateConsole && this.platform.userVenue(user.id) === this.venueId
+      ? "\n\nВ клиентском боте теперь выбрана эта же точка."
+      : "";
     let sent;
     if (ready) {
       // Администратор точки знает её лучше всех: что бот просит проверить — сразу ему
@@ -767,7 +771,7 @@ const methods = {
       // Панель в отдельном боте: в клиентском он, как и все, — клиент и может посмотреть на бота глазами клиентов
       const client = this.platform?.clientLinkOf(this) || `https://t.me/${this.me.username}`;
       const look = this.separateConsole
-        ? `\n\n👀 <b>Как это видят клиенты:</b> откройте ${esc(client)} и напишите как клиент. Ответит бот, а если он позовёт мастера — карточка придёт сюда, и ответить можно отсюда.`
+        ? `${selected}\n\n👀 <b>Как это видят клиенты:</b> откройте ${esc(client)} и напишите как клиент. Ответит бот, а если он позовёт мастера — карточка придёт сюда, и ответить можно отсюда.`
         : "";
       // Клиенты пишут и ему в личку: бот ответит и там, если подключить к Telegram бота, которому пишут клиенты
       const biz = connected
@@ -781,7 +785,7 @@ const methods = {
     } else {
       sent = await this.sendHtml(
         user.id,
-        `Добро пожаловать, ${esc(user.first_name || "мастер")}! 💈\n\nЯ онлайн-администратор: отвечаю клиентам 24/7, показываю свободное время и записываю. Если я не уверен или что-то сломалось — сразу зову вас.\n\n<b>Давайте настроим вашу точку.</b> Пришлите ссылку на ваш барбершоп в Яндекс.Картах или 2ГИС — я сам заберу адрес, график и прайс. Или нажмите «Опишу словами».`,
+        `Добро пожаловать, ${esc(user.first_name || "мастер")}! 💈\n\nЯ онлайн-администратор: отвечаю клиентам 24/7, показываю свободное время и записываю. Если я не уверен или что-то сломалось — сразу зову вас.${selected}\n\n<b>Давайте настроим вашу точку.</b> Пришлите ссылку на ваш барбершоп в Яндекс.Картах или 2ГИС — я сам заберу адрес, график и прайс. Или нажмите «Опишу словами».`,
         { reply_markup: { inline_keyboard: [[btn("✏️ Опишу словами", "s:edit"), btn("💈 Меню", "m:panel")]] } }
       );
     }
@@ -900,6 +904,12 @@ const methods = {
     const replyTo = ref ? this.conv(ref) : null;
     // Обычное сообщение — туда, что мастер выбрал последним (см. dialogFocus)
     const dialog = replyTo ? null : this.conv(this.dialogFocus(a));
+    // Уведомление могло относиться к удалённому демо. Такой ответ нельзя
+    // перенаправлять другому клиенту, даже если мастер сейчас пишет ему.
+    if (msg.reply_to_message && !replyTo && (ref || dialog)) {
+      await api.sendMessage(uid, "Не удалось определить переписку. Откройте её заново в панели.");
+      return true;
+    }
     if (a.mode && !replyTo && !dialog) {
       this.bufferSetupInput(a, msg, api);
       return true;

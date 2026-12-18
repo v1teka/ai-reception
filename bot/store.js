@@ -64,16 +64,17 @@ class Store {
   }
 
   flush() {
-    if (this.timer) {
-      clearTimeout(this.timer);
-      this.timer = null;
-    }
     if (this.closed) return;
     fs.mkdirSync(path.dirname(this.file), { recursive: true });
     const tmp = this.file + ".tmp";
     // Без отступов: файл на ~15% меньше и пишется почти вдвое быстрее (читать удобно через jq)
     fs.writeFileSync(tmp, JSON.stringify(this.state));
     fs.renameSync(tmp, this.file);
+    // При неудачной принудительной записи ранее запланированная остаётся в силе.
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
   }
 
   // Последняя запись — и больше файл не трогаем (данные удалённого заведения переезжают в архив)

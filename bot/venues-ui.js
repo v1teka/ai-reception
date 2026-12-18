@@ -5,6 +5,7 @@ const { renderSummary, emptyShop } = require("./shop");
 const { extractMapUrl, mapOf } = require("./maps");
 const { checkLines, hasErrors } = require("./review");
 const { esc, truncate } = require("./util");
+const { demoButtons, onDemoCallback, showClients } = require("./demo");
 
 const TOKEN_RE = /\d{5,}:[A-Za-z0-9_-]{30,}/;
 
@@ -35,6 +36,7 @@ const methods = {
     if (!m) return false;
     const uid = msg.from.id;
     const api = this.uiApi(source);
+    this.demoConfirmations.delete(uid);
     if (m[1].toLowerCase() === "venues") {
       this.setMode(uid, null);
       await this.showVenues(uid, api);
@@ -62,6 +64,11 @@ const methods = {
     if (text.startsWith("/")) {
       this.setMode(uid, null);
       return false;
+    }
+    if (mode === "find-client") {
+      this.setMode(uid, null);
+      if (this.sharedConsole && source === "console") await showClients(this, api, uid, null, 0, text.trim());
+      return true;
     }
     if (mode === "await_venue") {
       const url = extractMapUrl(text);
@@ -194,6 +201,7 @@ const methods = {
 
   createdKeyboard(rec) {
     return [
+      ...demoButtons(this, rec),
       [this.btn("💈 Панель заведения", `open:${rec.id}`), { text: "✏️ Поправить данные", callback_data: `${rec.id}|s:edit` }],
       [this.btn("🏪 Все заведения", "list")],
     ];
@@ -228,6 +236,7 @@ const methods = {
     if (this.sharedConsole) lines.push(`<i>Клиенты пишут в @${esc(this.sharedMe.username)}, панель мастера — здесь, в @${esc(this.sharedConsoleMe.username)}.</i>`);
     const kb = list.slice(0, 40).map((rec) => [this.btn(`${rec.id === cur ? "▶️ " : ""}${truncate(this.venueName(rec.id), 40)}`, `v:${rec.id}`)]);
     kb.push([this.btn("➕ Новое заведение", "new")]);
+    kb.push([this.btn("👥 Пользователи", "demo:users")]);
     kb.push([this.btn("🛠 Бот панели", "panel")]);
     return this.ownerShow(api, uid, lines.join("\n"), kb, cq);
   },
@@ -251,9 +260,13 @@ const methods = {
     } else lines.push(`🤖 Общий бот @${esc(this.sharedMe.username)}`);
     lines.push(`🔗 Для клиентов: ${esc(d.clientLink)}`);
     const kb = [
+      ...demoButtons(this, rec),
       [this.btn("💈 Панель заведения", `open:${id}`), this.btn("🔗 Ссылка администратору", `inv:${id}`)],
       [this.btn("👤 Администраторы", `adm:${id}`), this.btn("🤖 Отдельный бот", `bot:${id}`)],
     ];
+    if (this.sharedConsole && this.isShared(app) && rec.bot.mode === "shared") {
+      kb.push([this.btn("🧹 Начать своё демо заново", `demo:reset:${id}`)]);
+    }
     if (!d.default) kb.push([this.btn("⭐ Сделать основным", `def:${id}`), this.btn("🗑 Удалить", `del:${id}`)]);
     kb.push([this.btn("◀️ Заведения", "list")]);
     if (d.default) lines.push("", "<i>Основное заведение: в него попадает тот, кто открыл бота без ссылки заведения.</i>");
@@ -349,6 +362,13 @@ const methods = {
     if (this.sharedConsole && source === "main") {
       await answer(`Заведения — в боте панели @${this.sharedConsoleMe.username}`, true);
       return this.sayPanelMoved(uid);
+    }
+    if (cq.message?.chat?.type !== "private" || cq.message.chat.id !== uid) return answer("Откройте /venues в личном чате с ботом");
+    const confirming = data.startsWith("demo:confirm:");
+    if (!confirming) this.demoConfirmations.delete(uid);
+    if (data.startsWith("demo:")) {
+      if (!confirming && this.mode(uid)) this.setMode(uid, null);
+      return onDemoCallback(this, api, cq, data, answer);
     }
     const [act, id, arg] = data.split(":");
     const rec = id ? this.state.venues[id] : null;

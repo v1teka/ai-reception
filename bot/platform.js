@@ -115,6 +115,7 @@ class Platform {
     this.dataDir = cfg.dataDir || path.dirname(cfg.dataFile);
     this.store = new Store(path.join(this.dataDir, "platform.json"), { log, defaults: defaultPlatformState, normalize: normalizePlatform });
     this.apps = new Map(); // id заведения -> App
+    this.demoConfirmations = new Map(); // одно подтверждение на владельца, до перезапуска
     this.ownBots = new Map(); // id заведения -> { api, me, token, poller } — у заведения свой бот
     this.avitoLinks = new Map(); // id заведения -> AvitoLink — клиенты пишут заведению на Авито
     this.pollers = [];
@@ -654,8 +655,14 @@ class Platform {
   // Возвращает приписку к сообщению владельцу «принял приглашение».
   onAdminJoined(app, user) {
     const rec = this.state.venues[app.venueId];
-    if (!rec || rec.legacy) return ""; // прежняя точка: как раньше, уведомления не трогаем
-    if (this.isShared(app)) this.enter(user.id, app.venueId, { panel: true });
+    if (!rec) return "";
+    // Только успешное приглашение выбирает точку сразу в обоих чатах. В одном боте
+    // enter обновит оба поля за один вызов. Дальше панель и клиент снова независимы.
+    if (this.isShared(app)) {
+      this.enter(user.id, app.venueId, { panel: true });
+      if (this.sharedConsole) this.enter(user.id, app.venueId);
+    }
+    if (rec.legacy) return ""; // у прежней точки не меняем уведомления
     let muted = false;
     for (const a of Object.values(app.state.admins)) {
       if (!this.isOwner(a.id) || Number(a.id) === Number(user.id) || a.notify === false) continue;
@@ -805,7 +812,12 @@ class Platform {
       const text = moved ? `Это заведение теперь в своём боте: @${moved}` : "Это заведение больше не работает в этом боте";
       return this.uiApi(source).call("answerCallbackQuery", { callback_query_id: cq.id, text, show_alert: true }).catch(() => {});
     }
-    this.enter(cq.from.id, id, { panel: source === "console" });
+    // Удалённая переписка или запись: пусть App покажет обычный отказ,
+    // но нажатие старой кнопки не переключит панель и не прервёт настройку.
+    const [ns, , target] = data.split(":");
+    const missing = (ns === "c" && !app.conv(target)) ||
+      (ns === "b" && !app.state.bookings.some((b) => b.id === target && b.status === "active"));
+    if (!missing) this.enter(cq.from.id, id, { panel: source === "console" });
     return app.handleUpdate({ ...u, callback_query: { ...cq, data } }, source);
   }
 
@@ -832,6 +844,8 @@ class Platform {
     if (clientBot && mid && this.oldPanelMessage(uid, mid)) return this.sayPanelMoved(uid, { reply: true });
     const replied = mid ? this.venueOfMessage(uid, mid, source) : null;
     if (replied) {
+      const ref = !clientBot && replied.state.consoleRefs[`${uid}:${mid}`];
+      if (ref && !replied.conv(ref)) return api.sendMessage(uid, "Эта переписка удалена. Ответ никому не отправлен.");
       const panel = split && source === "console";
       const cur = this.apps.get(panel ? this.state.users[uid]?.admin : this.userVenue(uid));
       if (!(cur && cur !== replied && cur.setupFresh(cur.state.admins[uid]))) this.enter(uid, replied.venueId, { panel });
@@ -879,8 +893,10 @@ class Platform {
     const clientBot = Boolean(this.sharedConsole) && source === "main";
     if (payload === "venues" && this.isOwner(uid)) return clientBot ? this.sayPanelMoved(uid) : this.showVenues(uid, api);
     if (payload.startsWith("adm_")) {
-      const code = payload.slice(4);
-      const app = this.sharedApps().find((a) => a.state.invites[code]);
+      const m = msg.text.match(/^\/start(?:@(\w+))?\s+adm_([\w-]+)\s*$/);
+      const me = source === "console" ? this.sharedConsoleMe : this.sharedMe;
+      const code = m && (!m[1] || m[1].toLowerCase() === me?.username.toLowerCase()) && m[2];
+      const app = code && this.sharedApps().find((a) => Object.hasOwn(a.state.invites, code));
       if (!app) return api.sendMessage(uid, "Ссылка-приглашение недействительна или уже использована. Попросите у владельца новую.");
       if (this.isOwner(uid)) {
         // Владелец открыл ссылку сам — не тратим её: она для администратора заведения
@@ -893,8 +909,8 @@ class Platform {
           [{ text: `Открыть @${panel}`, url: `https://t.me/${panel}?start=${payload}` }],
         ]);
       }
-      this.enter(uid, app.venueId, { panel: source === "console" });
-      return app.handleUpdate(u, source);
+      // Пока acceptInvite не проверил срок и однократность, даже панель менять рано.
+      return app.acceptInvite(msg.from, code, app.apiFor(source));
     }
     if (payload.startsWith("bizChat")) {
       const chatId = payload.slice(7);
@@ -1074,6 +1090,7 @@ class Platform {
 
   // Заведения общего бота — на бота панели (api, me) или обратно в общий бот (null)
   usePanel(api, me) {
+    this.demoConfirmations.clear();
     this.sharedConsole = api || null;
     this.sharedConsoleMe = me || null;
     for (const app of this.sharedApps()) {

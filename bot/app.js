@@ -80,6 +80,7 @@ class App {
     this.holdTasks = new Map(); // id разговора -> отправка «уточню»: следующий ответ бота ждёт, пока она закончится
     this.setupBuffers = new Map(); // id мастера -> накопленный ввод для настройки
     this.tasks = new Set();
+    this.activeUpdates = 0; // в том числе обработчики панели, ожидающие Telegram вне run()
     this.keyIndex = new Map();
     for (const c of Object.values(this.state.conversations)) {
       this.keyIndex.set(c.key, c.id);
@@ -234,6 +235,15 @@ class App {
   // ---------- маршрутизация ----------
 
   async handleUpdate(u, source = "main") {
+    this.activeUpdates++;
+    try {
+      return await this.dispatchUpdate(u, source);
+    } finally {
+      this.activeUpdates--;
+    }
+  }
+
+  async dispatchUpdate(u, source) {
     // Бот панели клиентам не пишет: Telegram Business подключают к боту, которому пишут клиенты
     if (source === "console" && (u.business_connection || u.business_message)) {
       return u.business_connection ? this.refuseBusiness(u.business_connection) : undefined;

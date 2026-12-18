@@ -1147,3 +1147,639 @@ test("Telegram Business у владельцев точек: приглашени
   assert.equal(app.state.businessConnections.bcI.allowed, true);
   assert.match(lastFrom(822, "main-token"), /^✅ <b>Бот подключён к вашему Telegram\.<\/b>/);
 });
+
+// ---------- Клиент и панель в нескольких заведениях ----------
+
+const panel = { source: "console" };
+const startInvite = (p, uid, link) => says(p, uid, "/start@test_admin_bot " + link.split("start=")[1], panel);
+const choices = (p, uid) => [p.state.users[uid]?.venue, p.state.users[uid]?.admin];
+
+test("каждое принятое приглашение выбирает точку в обоих ботах, переход по панели и отказы — нет", async () => {
+  const p = await makePlatform({ adminBot: true });
+  const a = await createByUrl(p);
+  const b = await createByUrl(p, { ...importedShop, name: "Студия Б" });
+  const first = p.adminInvite("v1", OWNER);
+  await startInvite(p, 700, first);
+  assert.deepEqual(choices(p, 700), ["v1", "v1"], "явно выбрана даже первая (legacy) точка");
+  assert.notEqual(p.apps.get("v1").state.admins[OWNER].notify, false);
+
+  await startInvite(p, 700, a.invite);
+  assert.deepEqual(choices(p, 700), [a.rec.id, a.rec.id]);
+  assert.match(lastTo(700), /В клиентском боте теперь выбрана эта же точка/);
+  await startInvite(p, 700, b.invite);
+  assert.deepEqual(choices(p, 700), [b.rec.id, b.rec.id]);
+  assert.equal(lastFrom(700, "main-token"), "", "без сообщений в личный клиентский чат");
+  assert.equal(a.app.role(700), "admin");
+  assert.equal(b.app.role(700), "admin");
+
+  const expired = p.adminInvite(a.rec.id, OWNER);
+  clock += 8 * 86400000;
+  for (const link of [a.invite, expired, a.invite + "-missing"]) {
+    await startInvite(p, 700, link);
+    assert.match(lastTo(700), /недействительна/);
+    assert.deepEqual(choices(p, 700), [b.rec.id, b.rec.id]);
+  }
+  await press(p, 700, a.rec.id + "|m:panel", panel);
+  assert.deepEqual(choices(p, 700), [b.rec.id, a.rec.id]);
+  await p.stop();
+
+  const q = await makePlatform({ adminBot: true, dir: p.dir, keep: true });
+  assert.deepEqual(choices(q, 700), [b.rec.id, a.rec.id]);
+  an.respond = () => confident("Работаем");
+  await says(q, 700, "Открыто?");
+  await q.idle();
+  assert.ok(convOf(q.apps.get(b.rec.id), 700));
+  assert.equal(convOf(q.apps.get(a.rec.id), 700), null);
+});
+
+test("в одном боте использованная и просроченная ссылки не уводят клиента из другого заведения", async () => {
+  const p = await makePlatform();
+  const { invite, rec, app } = await createByUrl(p);
+  await join(p, invite, 700);
+  assert.deepEqual(choices(p, 700), [rec.id, rec.id]);
+  await says(p, 501, "/start demo");
+  const expired = p.adminInvite(rec.id, OWNER);
+  clock += 8 * 86400000;
+  for (const link of [invite, expired]) {
+    await join(p, link, 501);
+    assert.equal(p.userVenue(501), "v1");
+    assert.equal(app.role(501), null);
+  }
+});
+
+test("два действующих клиента — явный выбор и основная точка — переживают чужие приглашения и перезапуск", async () => {
+  const p = await makePlatform({ adminBot: true });
+  const a = await createByUrl(p);
+  const b = await createByUrl(p, { ...importedShop, name: "Студия Б" });
+  p.setDefault(b.rec.id);
+  await says(p, 501, "/start " + a.rec.slug);
+  await says(p, 502, "/start");
+  await p.idle();
+  await startInvite(p, 700, a.invite);
+  await startInvite(p, 700, b.invite);
+  await p.stop();
+  const q = await makePlatform({ adminBot: true, dir: p.dir, keep: true });
+  assert.equal(q.state.defaultVenue, b.rec.id);
+  assert.equal(q.state.users[501].venue, a.rec.id);
+  assert.equal(q.state.users[502]?.venue, undefined);
+  assert.deepEqual(choices(q, 700), [b.rec.id, b.rec.id]);
+  an.respond = () => confident("Открыто");
+  for (const [uid, target, other] of [[501, a, b], [502, b, a]]) {
+    assert.equal(q.userVenue(uid), target.rec.id);
+    await says(q, uid, "Вы работаете?");
+    await q.idle();
+    const app = q.apps.get(target.rec.id);
+    assert.equal(app.role(uid), null);
+    assert.equal(convOf(app, uid).id, convOf(target.app, uid).id);
+    assert.equal(convOf(q.apps.get(other.rec.id), uid), null);
+    assert.ok(JSON.stringify(an.requests.at(-1).body.system).includes(app.shop.name));
+  }
+});
+
+const demo = (p, action) => press(p, OWNER, "P:demo:" + action, panel);
+const answerText = () => tg.of("answerCallbackQuery").at(-1)?.params.text;
+const confirmButton = () => {
+  const button = buttons(lastShown(OWNER)).find((b) => b.callback_data?.startsWith("P:demo:confirm:"));
+  assert.ok(button, "владельцу показано подтверждение");
+  return button.callback_data;
+};
+
+test("демо — та же клиентская ссылка без приглашения, прав или изменения выбора", async () => {
+  const p = await makePlatform({ adminBot: true });
+  const { app, rec } = await createByUrl(p, { ...importedShop, name: "Тест & <Зал>" });
+  await says(p, OWNER, "/start demo");
+  await p.idle();
+  const before = choices(p, OWNER);
+  const invites = structuredClone(app.state.invites);
+  await press(p, OWNER, "P:v:" + rec.id, panel);
+  const card = lastShown(OWNER);
+  assert.equal(buttons(card).find((b) => /Открыть как клиент/.test(b.text)).url, p.clientLink(rec));
+  assert.ok(buttons(card).some((b) => b.callback_data === "P:inv:" + rec.id));
+  const share = buttons(card).find((b) => /Поделиться демо/.test(b.text));
+  await press(p, OWNER, share.callback_data, panel);
+  const message = lastShown(OWNER);
+  assert.match(message.text, /Тест &amp; &lt;Зал&gt;/);
+  assert.deepEqual(message.text.match(/https:\/\/\S+/g), [p.clientLink(rec)]);
+  assert.doesNotMatch(message.text, /adm_|own_|приглашен|Проверьте/);
+  assert.equal(buttons(message).length, 0);
+  assert.deepEqual(app.state.invites, invites);
+  assert.deepEqual(choices(p, OWNER), before);
+  await says(p, 501, "/start " + rec.slug);
+  await p.idle();
+  assert.equal(app.role(501), null);
+  await says(p, 501, "/settings", panel);
+  assert.match(lastTo(501), /Доступ выдаёт/);
+  app.shop.name = "Студия https://example.com";
+  await press(p, OWNER, share.callback_data, panel);
+  assert.match(answerText(), /название/);
+  assert.deepEqual(lastShown(OWNER), message);
+});
+
+test("диагностика видит прямой чат без ссылки, поиск и страницы без Business и Авито", async () => {
+  const p = await makePlatform({ adminBot: true });
+  const app = p.apps.get("v1");
+  await says(p, 501, "/start", { name: "Иван & <Пётр>" });
+  await p.idle();
+  assert.equal(p.state.users[501], undefined);
+  app.getConv({ kind: "business", connId: "bc1", chatId: 881 }, user(881));
+  app.getConv({ kind: "avito", chatId: 882 }, user(882));
+  for (let i = 601; i <= 612; i++) p.enter(i, "v1");
+  await says(p, OWNER, "/venues", panel);
+  const entry = buttons(lastShown(OWNER)).find((b) => /Пользователи/.test(b.text));
+  await press(p, OWNER, entry.callback_data, panel);
+  assert.match(lastShown(OWNER).text, /1\/2/);
+  const pages = [lastShown(OWNER)];
+  await demo(p, "users:1");
+  pages.push(lastShown(OWNER));
+  const links = pages.flatMap(buttons).map((b) => b.callback_data);
+  assert.ok(links.includes("P:demo:user:501"));
+  assert.ok(links.includes("P:demo:user:612"));
+  assert.ok(!links.some((l) => /:88[12]$/.test(l)));
+  await demo(p, "find");
+  await says(p, OWNER, "иван", panel);
+  assert.ok(buttons(lastShown(OWNER)).some((b) => b.callback_data === "P:demo:user:501"));
+  await demo(p, "user:501");
+  assert.match(lastShown(OWNER).text, /Иван &amp; &lt;Пётр&gt;/);
+  assert.match(lastShown(OWNER).text, /основная, без выбора/);
+  assert.equal(p.state.users[501], undefined);
+  assert.equal(app.role(501), null);
+  for (const screen of [...pages, lastShown(OWNER)]) {
+    assert.ok(buttons(screen).every((b) => !b.callback_data || Buffer.byteLength(b.callback_data) <= 64));
+  }
+});
+
+test("ручная смена по подтверждению сохраняет роль, режим, панель, историю и Business без отправки клиенту", async () => {
+  const p = await makePlatform({ adminBot: true });
+  const { rec, app, invite } = await createByUrl(p);
+  await startInvite(p, 700, invite);
+  await says(p, 700, "/start");
+  await p.idle();
+  p.setMode(700, "test-mode");
+  p.state.business.bc = rec.id;
+  app.state.businessConnections.bc = { id: "bc", userId: 700, enabled: true, allowed: true, rights: { can_reply: true } };
+  const before = JSON.stringify(app.state);
+  const count = tg.sentTo(700).length;
+  await demo(p, "user:700");
+  assert.match(lastShown(OWNER).text, /может отвечать/);
+  await demo(p, "pick:700");
+  assert.ok(buttons(lastShown(OWNER)).some((b) => b.callback_data === "P:demo:move:700:v1"));
+  await demo(p, "move:700:v1");
+  assert.equal(p.userVenue(700), rec.id);
+  const ok = confirmButton();
+  await press(p, OWNER, ok, panel);
+  assert.deepEqual(choices(p, 700), ["v1", rec.id]);
+  assert.equal(p.mode(700), "test-mode");
+  assert.equal(JSON.stringify(app.state), before);
+  assert.equal(p.state.business.bc, rec.id);
+  assert.equal(app.role(700), "admin");
+  assert.equal(p.apps.get("v1").role(700), null);
+  assert.equal(convOf(p.apps.get("v1"), 700), null);
+  assert.equal(tg.sentTo(700).length, count);
+  await press(p, OWNER, ok, panel);
+  assert.match(answerText(), /устарело/);
+  await says(p, 700, "/start " + rec.slug);
+  await p.idle();
+  assert.equal(p.userVenue(700), rec.id);
+});
+
+test("можно явно выбрать текущую основную, а чужая, просроченная и устаревшая кнопки не меняют маршрут", async () => {
+  const p = await makePlatform({ adminBot: true, env: { OWNER_IDS: OWNER + ",101" } });
+  const { rec } = await createByUrl(p);
+  await says(p, 501, "/start");
+  await p.idle();
+  await demo(p, "move:501:v1");
+  const ok = confirmButton();
+  await press(p, 101, ok, panel);
+  assert.match(answerText(), /устарело/);
+  await press(p, 501, ok, panel);
+  assert.equal(answerText(), "Нет доступа");
+  await press(p, OWNER, ok);
+  assert.match(answerText(), /в боте панели/);
+  assert.equal(p.state.users[501], undefined);
+  await press(p, OWNER, ok, panel);
+  p.setDefault(rec.id);
+  assert.equal(p.userVenue(501), "v1");
+  await demo(p, "move:501:" + rec.id);
+  const later = confirmButton();
+  clock += 6 * 60000;
+  await press(p, OWNER, later, panel);
+  assert.match(answerText(), /устарело/);
+  assert.equal(p.userVenue(501), "v1");
+  await demo(p, "move:501:" + rec.id);
+  const stale = confirmButton();
+  await says(p, 501, "/start " + rec.slug);
+  await p.idle();
+  await press(p, OWNER, stale, panel);
+  assert.match(answerText(), /устарело/);
+  await demo(p, "move:501:v1");
+  const cancel = confirmButton();
+  await demo(p, "user:501");
+  await press(p, OWNER, cancel, panel);
+  assert.match(answerText(), /устарело/);
+  assert.equal(p.userVenue(501), rec.id);
+});
+
+test("смена и сброс закрыты без отдельной панели, на чужих экранах, в своём боте точки и после её удаления", async () => {
+  const p = await makePlatform();
+  const { rec } = await createByUrl(p);
+  await says(p, 501, "/start demo");
+  await p.idle();
+  const change = "P:demo:move:501:" + rec.id;
+  await press(p, OWNER, change);
+  assert.match(answerText(), /отдельного бота панели/);
+  await press(p, OWNER, "P:demo:reset:v1");
+  assert.match(answerText(), /отдельного бота панели/);
+  tg.bots[PANEL_TOKEN] = PANEL_ME;
+  await p.attachPanelBot(PANEL_TOKEN);
+  const before = choices(p, 501);
+  await p.handleShared({ callback_query: { id: "bad", from: user(OWNER), data: change,
+    message: { message_id: 3, chat: { id: 501, type: "private" } } } }, "console");
+  assert.match(answerText(), /личном чате/);
+  await press(p, OWNER, change, panel);
+  const confirm = confirmButton();
+  await p.attachBot(rec.id, OWN_TOKEN);
+  await press(p, OWNER, confirm, panel);
+  assert.match(answerText(), /устарело/);
+  await press(p, OWNER, change, panel);
+  assert.match(answerText(), /недоступна/);
+  await p.deleteVenue(rec.id);
+  await demo(p, "share:" + rec.id);
+  assert.match(answerText(), /недоступно/);
+  assert.deepEqual(choices(p, 501), before);
+});
+
+test("приглашение обрабатывается один раз до ожидания Telegram, новый выбор остаётся в силе", async () => {
+  const p = await makePlatform({ adminBot: true });
+  const { app, rec, invite } = await createByUrl(p);
+  const code = invite.split("adm_")[1];
+  for (const bad of [invite + " ещё", invite + "?bad"]) {
+    await startInvite(p, 503, bad);
+    assert.equal(p.state.users[503], undefined);
+  }
+  await says(p, 503, "/start@other_bot adm_" + code, panel);
+  await says(p, 503, "/start adm_constructor", panel);
+  assert.equal(p.state.users[503], undefined);
+  await join(p, invite, 503);
+  assert.match(lastTo(503), /Панель мастера теперь/);
+  assert.equal(app.state.invites[code].usedBy, undefined);
+  const expired = p.adminInvite(rec.id, OWNER);
+  clock += 7 * 86400000;
+  let release;
+  app.setCommands = () => new Promise((resolve) => { release = resolve; });
+  const accepting = startInvite(p, 503, invite);
+  assert.deepEqual(choices(p, 503), [rec.id, rec.id]);
+  assert.equal(app.state.invites[code].usedBy, 503, "ровно на границе срока");
+  assert.equal(convOf(app, 503), null);
+  clock++;
+  await startInvite(p, 504, expired);
+  await startInvite(p, 505, invite);
+  for (const uid of [504, 505]) {
+    assert.equal(app.role(uid), null);
+    assert.equal(p.state.users[uid], undefined);
+  }
+  await says(p, 503, "/start demo");
+  release();
+  await accepting;
+  await p.idle();
+  assert.deepEqual(choices(p, 503), ["v1", rec.id]);
+  assert.doesNotMatch(lastFrom(503, "admin-token"), /теперь выбрана эта же точка/);
+});
+
+const { createBooking, freeStarts } = require("../bot/schedule");
+
+function demoBooking(app, c, time) {
+  const result = createBooking(app.state, app.shop, {
+    date: "2026-11-06", time, serviceId: app.shop.services[0].id, now: clock,
+    client: { key: c.id, tgId: c.client.id, name: "Иван" },
+  });
+  assert.equal(result.ok, true, result.error);
+  return result.booking;
+}
+
+test("сброс своего демо удаляет только прямой чат и все его записи, старые кнопки и ответы безопасны после рестарта", async () => {
+  const p = await makePlatform({ adminBot: true });
+  const { app, rec, invite } = await createByUrl(p);
+  app.shop.demoBusy = false;
+  await startInvite(p, 700, invite);
+  await says(p, OWNER, "/start " + rec.slug);
+  await says(p, OWNER, "/start demo");
+  await says(p, 501, "/start " + rec.slug);
+  await p.idle();
+  const me = convOf(app, OWNER);
+  const other = convOf(app, 501);
+  const legacy = p.apps.get("v1");
+  assert.equal(convOf(legacy, OWNER).id, me.id, "одинаковые локальные ID в разных точках");
+  const biz = app.getConv({ kind: "business", connId: "bc", chatId: OWNER }, user(OWNER));
+  const avito = app.getConv({ kind: "avito", chatId: OWNER }, user(OWNER));
+  me.phone = "old-phone";
+  app.pushMessage(me, { role: "client", text: "Старый вопрос про бороду" });
+  me.unsent = { text: "Старый ответ" };
+  me.status = "admin";
+  me.handledBy = 700;
+  Object.assign(app.state.admins[700], { relayTo: me.id, mode: "await_edit", focus: "dialog" });
+  app.state.admins[OWNER].relayTo = other.id;
+  other.status = "admin";
+  other.handledBy = OWNER;
+  app.state.consoleRefs = { [OWNER + ":300"]: me.id, [OWNER + ":301"]: other.id };
+  app.state.refsStash = { 9: { "700:11": me.id, "700:12": other.id } };
+  const b = demoBooking(app, me, "10:00");
+  const cancelled = demoBooking(app, me, "11:00");
+  cancelled.status = "cancelled";
+  const past = demoBooking(app, me, "12:00");
+  past.date = "2026-10-25";
+  demoBooking(app, other, "13:00");
+  demoBooking(app, biz, "14:00");
+  demoBooking(app, avito, "15:00");
+  const times = () => freeStarts(app.state, app.shop, { date: b.date, staffId: b.staffId, slots: b.slots, now: clock });
+  assert.ok(!times().includes(b.start));
+
+  const before = structuredClone(app.state);
+  const adjacent = structuredClone(legacy.state);
+  const selection = structuredClone(p.state.users);
+  const sent = tg.of("sendMessage").length;
+  await demo(p, "reset:" + rec.id);
+  const preview = lastShown(OWNER).text;
+  assert.match(preview, /Ваши записи — 3/);
+  assert.match(preview, /активна/);
+  assert.match(preview, /отменена/);
+  assert.match(preview, /прошла/);
+  assert.doesNotMatch(preview, /B4|B5|B6/);
+  assert.deepEqual(app.state, before, "предпросмотр без изменений");
+  const ok = confirmButton();
+  await press(p, OWNER, ok, panel);
+  assert.match(answerText(), /сброшено/);
+  assert.equal(tg.of("sendMessage").length, sent, "нет уведомлений об отмене");
+  assert.equal(app.keyIndex.has(me.key), false);
+  assert.equal(app.conv(me.id), null);
+  assert.ok(times().includes(b.start));
+  assert.deepEqual(p.state.users, selection);
+  assert.deepEqual(legacy.state, adjacent);
+  delete before.conversations[me.id];
+  before.bookings = before.bookings.slice(3);
+  before.admins[700].relayTo = null;
+  before.admins[700].focus = "setup";
+  before.consoleRefs[OWNER + ":300"] = "deleted";
+  before.refsStash[9]["700:11"] = "deleted";
+  assert.deepEqual(app.state, before, "остальные записи, разговоры, роли и настройки не изменились");
+  await p.stop();
+
+  const q = await makePlatform({ adminBot: true, dir: p.dir, keep: true });
+  const clean = q.apps.get(rec.id);
+  assert.equal(convOf(clean, OWNER), null);
+  assert.equal(clean.state.bookings.length, 3);
+  assert.ok(convOf(q.apps.get("v1"), OWNER));
+  const recipientCount = tg.sentTo(501).length;
+  await says(q, OWNER, "Ответ на стёртое уведомление", { ...panel, reply_to_message: { message_id: 300 } });
+  assert.match(lastTo(OWNER), /переписка удалена/);
+  assert.equal(tg.sentTo(501).length, recipientCount);
+  await says(q, OWNER, "/start " + rec.slug);
+  await q.idle();
+  an.respond = () => confident("Работаем");
+  await says(q, OWNER, "Открыто?");
+  await q.idle();
+  const fresh = convOf(clean, OWNER);
+  assert.notEqual(fresh.id, me.id);
+  assert.equal(fresh.status, "bot");
+  assert.doesNotMatch(JSON.stringify(an.requests.at(-1).body), /old-phone|Старый вопрос|Старый ответ/);
+  await press(q, OWNER, "v1|m:panel", panel);
+  q.setMode(OWNER, "await_venue");
+  const active = structuredClone(q.state.users[OWNER]);
+  await press(q, OWNER, rec.id + "|c:take:" + me.id, panel);
+  assert.match(answerText(), /Переписка не найдена/);
+  await press(q, OWNER, rec.id + "|b:cx2:" + b.id, panel);
+  assert.match(answerText(), /не найдена/);
+  assert.deepEqual(q.state.users[OWNER], active, "старые кнопки не переключают панель и не прерывают ввод");
+  await press(q, OWNER, ok, panel);
+  assert.match(answerText(), /устарело/);
+  assert.deepEqual(q.state.users[OWNER], active);
+  assert.equal(convOf(clean, OWNER), fresh);
+});
+
+test("сброс требует свежего подтверждения, проверяет владельца, диалог и записи, откатывает ошибку сохранения", async () => {
+  const p = await makePlatform({ adminBot: true });
+  const { app, rec } = await createByUrl(p);
+  const reset = "reset:" + rec.id;
+  await demo(p, reset);
+  assert.match(answerText(), /нет демо/);
+  assert.equal(convOf(app, OWNER), null);
+  await says(p, OWNER, "/start " + rec.slug);
+  await p.idle();
+  const me = convOf(app, OWNER);
+  app.shop.demoBusy = false;
+  await demo(p, reset);
+  const old = confirmButton();
+  const b = demoBooking(app, me, "12:00");
+  await press(p, OWNER, old, panel);
+  assert.match(answerText(), /изменились/);
+  b.client.tgId = 777;
+  await demo(p, reset);
+  assert.match(answerText(), /однозначно/);
+  b.client.tgId = OWNER;
+
+  await demo(p, reset);
+  const before = confirmButton();
+  app.pushMessage(me, { role: "client", text: "Другой вопрос" });
+  await press(p, OWNER, before, panel);
+  assert.match(answerText(), /изменились/);
+  await demo(p, reset);
+  const ok = confirmButton();
+  await press(p, 501, ok, panel);
+  assert.equal(answerText(), "Нет доступа");
+  const flush = app.store.flush;
+  app.store.flush = () => { throw new Error("нет места"); };
+  await press(p, OWNER, ok, panel);
+  app.store.flush = flush;
+  assert.match(answerText(), /Не удалось сохранить/);
+  assert.equal(convOf(app, OWNER), me);
+  assert.deepEqual(app.state.bookings, [b]);
+  await press(p, OWNER, ok, panel);
+  assert.match(answerText(), /устарело/);
+  await demo(p, reset + ":501");
+  assert.match(answerText(), /Некорректная/);
+});
+
+test("сброс не опережает приветствие, ответ бота, операцию мастера и напоминание", async () => {
+  const p = await makePlatform({ adminBot: true });
+  const { app, rec } = await createByUrl(p);
+  const reset = "reset:" + rec.id;
+  await says(p, OWNER, "/start " + rec.slug);
+  await p.idle();
+  const c = convOf(app, OWNER);
+  await demo(p, reset);
+  const ok = confirmButton();
+  let release;
+  const wait = new Promise((resolve) => { release = resolve; });
+  app.run(() => wait);
+  await press(p, OWNER, ok, panel);
+  assert.match(answerText(), /обрабатывает/);
+  release();
+  await p.idle();
+  for (const set of [app.busy, app.rerun, app.holding]) {
+    set.add(c.id);
+    await demo(p, reset);
+    assert.match(answerText(), /обрабатывает/);
+    set.delete(c.id);
+  }
+  app.schedule(c.id, 60000);
+  await demo(p, reset);
+  assert.match(answerText(), /обрабатывает/);
+  app.cancelScheduled(c.id);
+  const original = app.onMessage;
+  app.onMessage = () => new Promise((resolve) => { release = resolve; });
+  const incoming = app.handleUpdate({ message: {} }, "console");
+  await demo(p, reset);
+  assert.match(answerText(), /обрабатывает/);
+  release();
+  await incoming;
+  app.onMessage = original;
+  assert.equal(convOf(app, OWNER), c);
+  await demo(p, reset);
+  await press(p, OWNER, confirmButton(), panel);
+  assert.equal(convOf(app, OWNER), null);
+});
+
+test("карточка различает автора последней реплики по времени, ведущего и историю другой точки", async () => {
+  const p = await makePlatform({ adminBot: true });
+  const { rec, app } = await createByUrl(p);
+  const c = app.getConv({ kind: "direct", chatId: 501 }, user(501));
+  p.enter(501, rec.id);
+  app.pushMessage(c, { role: "client", text: "Есть время?" });
+  app.pushMessage(c, { role: "client", text: "Позже", at: clock + 1 });
+  clock += 60000;
+  app.pushMessage(c, { role: "bot", text: "Можно в <пятницу>" }, { after: 1 });
+  assert.equal(c.messages.at(-1).text, "Позже");
+  c.status = "waiting";
+  c.handoff = { draft: "Не для показа" };
+  await demo(p, "user:501");
+  assert.match(lastShown(OWNER).text, /вопрос ждёт мастера, на остальное отвечает бот/);
+  assert.match(lastShown(OWNER).text, /2026-11-05 в 13:01 МСК · бот · «Можно в &lt;пятницу&gt;»/);
+  assert.doesNotMatch(lastShown(OWNER).text, /Не для показа|Позже/);
+  c.status = "admin";
+  c.handledBy = OWNER;
+  app.pushMessage(c, { role: "client", text: "Мой телефон 123-45-67" });
+  await demo(p, "user:501");
+  assert.match(lastShown(OWNER).text, /ведёт мастер/);
+  assert.match(lastShown(OWNER).text, /13:01 МСК · клиент/);
+  assert.doesNotMatch(lastShown(OWNER).text, /123-45-67|пятницу/);
+  c.session.closed = true;
+  await demo(p, "user:501");
+  assert.match(lastShown(OWNER).text, /завершён/);
+  p.enter(501, "v1");
+  await demo(p, "user:501");
+  assert.match(lastShown(OWNER).text, /нет прямой переписки/);
+  assert.match(lastShown(OWNER).text, /Последнее сообщение — Барбершоп Тест/);
+  assert.doesNotMatch(lastShown(OWNER).text, /завершён/);
+});
+
+test("ошибка записи маршрута не меняет неявный выбор и не расходует чужие данные", async () => {
+  const p = await makePlatform({ adminBot: true });
+  const { rec } = await createByUrl(p);
+  await says(p, 501, "/start");
+  await p.idle();
+  await demo(p, "move:501:" + rec.id);
+  const ok = confirmButton();
+  const flush = p.store.flush;
+  p.store.flush = () => { throw new Error("нет места"); };
+  try {
+    await press(p, OWNER, ok, panel);
+  } finally {
+    p.store.flush = flush;
+  }
+  assert.match(answerText(), /Не удалось сохранить/);
+  assert.equal(p.state.users[501], undefined);
+  assert.equal(p.userVenue(501), "v1");
+  await press(p, OWNER, ok, panel);
+  assert.match(answerText(), /устарело/);
+});
+
+test("все записи видны до подтверждения многостраничного сброса, отмена сохраняет весь список", async () => {
+  const p = await makePlatform({ adminBot: true });
+  const app = p.apps.get("v1");
+  const c = app.getConv({ kind: "direct", chatId: OWNER }, user(OWNER));
+  app.state.bookings = Array.from({ length: 95 }, (_, i) => ({
+    id: "B" + (i + 1), client: { key: c.id, tgId: OWNER }, date: "2026-10-25", start: 600,
+    serviceName: "Стрижка & укладка", staffName: "Мастер", status: "cancelled",
+  }));
+  const before = shown(OWNER).length;
+  await demo(p, "reset:v1");
+  const preview = shown(OWNER).slice(before);
+  assert.ok(preview.length > 1);
+  assert.ok(preview.every((m) => m.text.length <= 4096));
+  assert.ok(preview.slice(0, -1).every((m) => !buttons(m).length));
+  const ok = confirmButton();
+  assert.deepEqual(preview.map((m) => m.text).join(" ").match(/B\d+/g), app.state.bookings.map((b) => b.id));
+  await press(p, OWNER, buttons(preview.at(-1)).find((b) => b.text === "Отмена").callback_data, panel);
+  await press(p, OWNER, ok, panel);
+  assert.match(answerText(), /устарело/);
+  assert.equal(convOf(app, OWNER), c);
+  assert.equal(app.state.bookings.length, 95);
+});
+
+test("действующий Business не переезжает при втором приглашении, свой бот не меняет общие маршруты", async () => {
+  const p = await makePlatform({ adminBot: true });
+  const first = await createByUrl(p);
+  await startInvite(p, 700, first.invite);
+  await p.handleShared({ update_id: ++upd, business_connection: {
+    id: "bcA", user: user(700), user_chat_id: 700, date: 1000, rights: { can_reply: true }, is_enabled: true,
+  } });
+  assert.equal(p.state.business.bcA, first.rec.id);
+  await startInvite(p, 700, p.adminInvite("v1", OWNER));
+  await p.idle();
+  assert.deepEqual(choices(p, 700), ["v1", "v1"]);
+  assert.equal(p.state.business.bcA, first.rec.id);
+  assert.equal(first.app.state.businessConnections.bcA.allowed, true);
+  const other = await createByUrl(p, { ...importedShop, name: "Отдельный бот" });
+  await p.attachBot(other.rec.id, OWN_TOKEN);
+  const payload = p.adminInvite(other.rec.id, OWNER).split("start=")[1];
+  await p.handleOwn(other.rec.id, { update_id: ++upd, message: {
+    message_id: upd, chat: { id: 700, type: "private" }, from: user(700), date: 0, text: "/start " + payload,
+  } });
+  await p.idle();
+  assert.equal(p.apps.get(other.rec.id).role(700), "admin");
+  assert.deepEqual(choices(p, 700), ["v1", "v1"]);
+  assert.equal(p.state.business.bcA, first.rec.id);
+});
+
+test("сброс заблокирован во время рассылки, после сброса свои напоминания исчезают, чужие доходят", async () => {
+  const p = await makePlatform({ adminBot: true });
+  const { rec, app } = await createByUrl(p);
+  app.shop.demoBusy = false;
+  const me = app.getConv({ kind: "direct", chatId: OWNER }, user(OWNER));
+  const other = app.getConv({ kind: "direct", chatId: 503 }, user(503));
+  const first = demoBooking(app, me, "10:00");
+  demoBooking(app, me, "13:00");
+  demoBooking(app, other, "14:00");
+  const reset = "reset:" + rec.id;
+  clock = Date.parse("2026-11-06T06:00:00Z");
+  await demo(p, reset);
+  const old = confirmButton();
+  const deliver = app.deliver.bind(app);
+  let release;
+  const hold = new Promise((resolve) => { release = resolve; });
+  app.deliver = async (...args) => {
+    await hold;
+    return deliver(...args);
+  };
+  p.checkReminders();
+  await Promise.resolve();
+  try {
+    assert.ok(first.remindedAt);
+    await press(p, OWNER, old, panel);
+    assert.match(answerText(), /обрабатывает/);
+    await demo(p, reset);
+    assert.match(answerText(), /обрабатывает/);
+  } finally {
+    release();
+    app.deliver = deliver;
+  }
+  await p.idle();
+  await demo(p, reset);
+  await press(p, OWNER, confirmButton(), panel);
+  assert.equal(convOf(app, OWNER), null);
+  const count = tg.sentTo(OWNER).length;
+  clock = Date.parse("2026-11-06T09:30:00Z");
+  p.checkReminders();
+  await p.idle();
+  assert.equal(tg.sentTo(OWNER).length, count);
+  assert.match(lastTo(503), /Напоминаю/);
+});
