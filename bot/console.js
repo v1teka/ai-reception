@@ -7,6 +7,8 @@ const { renderSummary, renderFull, demoShop, emptyShop, serviceLine, hoursKnown 
 const { importFromMap, updateFromMessage, noteFromImages } = require("./setup");
 const { findMapLink } = require("./maps");
 const { reviewShop, checkLines } = require("./review");
+const { YclientsBooking } = require("./yclients-booking");
+const { YclientsError } = require("./yclients");
 
 const DAY = 86400000;
 const SETUP_FRESH_MS = 15 * 60 * 1000;
@@ -271,6 +273,7 @@ const methods = {
     const today = nowParts(this.shop.timezone, this.now()).date;
     const list = upcomingBookings(this.state, this.shop, { days: 7, now: this.now() });
     const lines = ["📅 <b>Записи на 7 дней</b>"];
+    if (this.state.yclients || list.some(b => b.yc)) lines.push("Здесь только записи через бота. Переносы и отмены в YCLIENTS проверяйте в журнале филиала.");
     if (!list.length) lines.push("", "Пока записей нет.");
     let day = null;
     for (const b of list) {
@@ -281,15 +284,16 @@ const methods = {
       lines.push(
         `${fmtTime(b.start)}–${fmtTime(b.start + b.durationMin)} · ${esc(b.serviceName)} · ${esc(b.client?.name || "")}${
           b.client?.phone ? ` (${esc(b.client.phone)})` : ""
-        } · ${esc(b.staffName)} · ${b.id}`
+        } · ${esc(b.staffName)} · ${b.id}${b.yc ? " · YCLIENTS №" + esc(b.yc.recordId) : ""}`
       );
     }
-    const kb = list.slice(0, 10).map((b) => [btn(`❌ ${b.id} · ${fmtTime(b.start)} ${truncate(b.client?.name || "", 20)}`, `b:cx:${b.id}`)]);
+    const kb = list.filter(b => !b.yc).slice(0, 10).map((b) => [btn(`❌ ${b.id} · ${fmtTime(b.start)} ${truncate(b.client?.name || "", 20)}`, `b:cx:${b.id}`)]);
     kb.push(BACK);
     return this.show(adminId, chunks(lines.join("\n"))[0], kb, cq);
   },
 
   async showSlots(adminId, cq) {
+    if (this.state.yclients) return this.showYclientsSlots(adminId, cq);
     const shop = this.shop;
     const today = nowParts(shop.timezone, this.now()).date;
     const lines = [`🕐 <b>Свободное время</b> (слот ${shop.slotMinutes} мин)`];
@@ -306,6 +310,49 @@ const methods = {
     }
     if (shop.demoBusy) lines.push("", "<i>Включена демо-занятость: часть окон занята «для вида». Выключить — в настройках.</i>");
     return this.show(adminId, chunks(lines.join("\n"))[0], [BACK], cq);
+  },
+
+  async showYclientsSlots(adminId, cq, page = 0, serviceId = null) {
+    if (!this.state.yclients) return this.showSlots(adminId, cq);
+    const yc = new YclientsBooking(this);
+    const kb = [];
+    const lines = [`📅 <b>YCLIENTS · филиал ${yc.company}</b>`];
+    try {
+      if (!serviceId) {
+        const services = await yc.services();
+        const pages = Math.max(1, Math.ceil(services.length / 8));
+        page = Number.isSafeInteger(page) ? Math.min(Math.max(0, page), pages - 1) : 0;
+        lines.push(services.length ? `Выберите услугу · ${page + 1} из ${pages}` : "Услуг для онлайн-записи нет.");
+        for (const s of services.slice(page * 8, page * 8 + 8)) {
+          kb.push([btn(truncate(s.name + (s.price ? " · " + s.price : ""), 60), `m:yctime:${s.id}:${page}`)]);
+        }
+        const nav = [];
+        if (page > 0) nav.push(btn("‹ Назад", `m:ycpage:${page - 1}`));
+        if (page + 1 < pages) nav.push(btn("Далее ›", `m:ycpage:${page + 1}`));
+        if (nav.length) kb.push(nav);
+      } else {
+        const result = await yc.freeSlots({ service_id: serviceId, date_from: yc.today, days: 2 });
+        if (result.error) lines.push("Услуга недоступна. Выберите другую.");
+        else {
+          lines.push(esc(result.service.name + " " + result.service.price));
+          for (const day of result.days) {
+            lines.push("", `<b>${esc(day.label)}</b>`);
+            if (!day.staff.length) lines.push("Нет свободного времени.");
+            for (const s of day.staff) lines.push(`${esc(s.name)} — ${s.times.join(", ")}`);
+          }
+        }
+        kb.push([btn("‹ Услуги", `m:ycpage:${page}`)]);
+      }
+    } catch (e) {
+      if (!(e instanceof YclientsError)) throw e;
+      this.run(() => this.notifyYclientsFailure(e, yc.link));
+      return this.show(adminId, "Не удалось получить данные от YCLIENTS. Попробуйте позже.", [BACK], cq);
+    }
+    if (this.state.yclients !== yc.link) return this.showPanel(adminId, cq);
+    kb.push(BACK);
+    const parts = chunks(lines.join("\n"), 3800);
+    if (parts.length > 1) return this.sendLong(adminId, lines.join("\n"), kb);
+    return this.show(adminId, parts[0], kb, cq);
   },
 
   async adminCancelBooking(adminId, id) {
@@ -332,9 +379,12 @@ const methods = {
   async showSettings(adminId, cq) {
     const s = this.shop;
     // Здесь — только то, без чего бот не работает (нет графика, нет услуг): остальное показано при загрузке и правке
-    const broken = s.demo ? [] : reviewShop(s).filter((c) => c.level === "error");
+    const yc = this.state.yclients;
+    const broken = s.demo || yc ? [] : reviewShop(s).filter((c) => c.level === "error");
     const lines = [
       "⚙️ <b>Настройки точки</b>",
+      ...(yc ? [`📅 YCLIENTS · ${yc.companyId} · ${yc.mode === "live" ? "рабочий" : "тестовый"} режим`,
+        "Услуги, цены, мастеров и время бот берёт из YCLIENTS. Ниже локальная карточка."] : []),
       "",
       renderSummary(s),
       ...(broken.length ? ["", ...checkLines(broken)] : []),
@@ -348,7 +398,7 @@ const methods = {
       [btn("🗺 Загрузить из Яндекс.Карт или 2ГИС", "s:yandex")],
       [btn("✏️ Изменить словами или фото", "s:edit")],
       [btn("📚 Знания", "s:kn"), btn("📋 Всё целиком", "s:all")],
-      [btn(`⏱ Слот: ${s.slotMinutes} мин`, "s:slot"), btn(`🎲 Демо-занятость: ${s.demoBusy ? "вкл" : "выкл"}`, "s:busy")],
+      ...(yc ? [] : [[btn(`⏱ Слот: ${s.slotMinutes} мин`, "s:slot"), btn(`🎲 Демо-занятость: ${s.demoBusy ? "вкл" : "выкл"}`, "s:busy")]]),
       [btn(`🗣 Режим секретаря: ${this.admin(adminId)?.secretary?.on ? "вкл" : "выкл"}`, "s:sec")],
     ];
     if (this.role(adminId) === "owner") kb.push([btn("🧹 Сбросить точку", "s:reset")]);
@@ -411,6 +461,11 @@ const methods = {
   // checks — что бот просит проверить (review.js): сверху, до данных, чтобы не потерялось в длинном прайсе
   async showPreview(adminId, shop, changes, checks = reviewShop(shop)) {
     const lines = ["👀 <b>Проверьте, что получилось</b>", ""];
+    if (this.state.yclients) {
+      lines.push("Услуги, цены, мастера и свободное время останутся из YCLIENTS. Вы редактируете локальную карточку.", "");
+      const local = new Set(reviewShop(shop).map(c => c.text));
+      checks = checks.filter(c => !local.has(c.text));
+    }
     if (checks.length) lines.push("⚠️ <b>Обратите внимание</b>", ...checkLines(checks), "");
     lines.push(renderFull(shop));
     if (changes?.length) {
@@ -678,13 +733,16 @@ const methods = {
         if (this.role(adminId) !== "owner") return;
         return this.show(
           adminId,
-          "🧹 <b>Сбросить точку?</b>\nДанные точки вернутся к демо, удалятся записи, переписки и доступы мастеров (кроме владельцев). Так бот можно передать другому мастеру.",
+          "🧹 <b>Сбросить точку?</b>\nДанные точки вернутся к демо, удалятся записи, переписки и доступы мастеров (кроме владельцев). Так бот можно передать другому мастеру." +
+            (this.state.yclients ? "\nYCLIENTS отключится. Реальные записи в журнале сохранятся." : ""),
           [[btn("Да, сбросить", "s:reset2"), btn("Нет", "m:settings")]],
           cq
         );
       case "reset2": {
         if (this.role(adminId) !== "owner") return;
+        if (this.yclientsWriting.size) return say("Сейчас создаётся запись. Повторите после её завершения.");
         const st = this.state;
+        st.yclients = null;
         st.shop = demoShop();
         st.bookings = [];
         st.conversations = {};
@@ -766,8 +824,11 @@ const methods = {
     let sent;
     if (ready) {
       // Администратор точки знает её лучше всех: что бот просит проверить — сразу ему
-      const checks = reviewShop(this.shop);
-      const review = checks.length ? `\n\n⚠️ <b>Обратите внимание</b>\n${checkLines(checks).join("\n")}` : "";
+      const yc = this.state.yclients;
+      const checks = yc ? [] : reviewShop(this.shop);
+      const review = yc
+        ? `\n\n📅 Услуги, цены, мастера и свободное время — из YCLIENTS. ${yc.mode === "live" ? "Рабочий режим." : "Тестовый режим без создания записей."}`
+        : checks.length ? `\n\n⚠️ <b>Обратите внимание</b>\n${checkLines(checks).join("\n")}` : "";
       // Панель в отдельном боте: в клиентском он, как и все, — клиент и может посмотреть на бота глазами клиентов
       const client = this.platform?.clientLinkOf(this) || `https://t.me/${this.me.username}`;
       const look = this.separateConsole
@@ -949,7 +1010,10 @@ const methods = {
       if (act === "panel") return this.showPanel(uid, cq);
       if (act === "list") return this.showList(uid, arg, cq);
       if (act === "bookings") return this.showBookings(uid, cq);
+      if (act === "slots" && this.state.yclients) return void this.run(() => this.showSlots(uid, cq));
       if (act === "slots") return this.showSlots(uid, cq);
+      if (act === "ycpage") return void this.run(() => this.showYclientsSlots(uid, cq, Number(arg)));
+      if (act === "yctime") return void this.run(() => this.showYclientsSlots(uid, cq, Number(extra), arg));
       if (act === "settings") return this.showSettings(uid, cq);
       if (act === "help") return this.show(uid, this.helpText(), [BACK], cq);
       if (act === "notify") {
@@ -969,6 +1033,7 @@ const methods = {
     if (ns === "b") {
       const b = this.state.bookings.find((x) => x.id === arg);
       if (!b || b.status !== "active") return answer("Запись уже отменена или не найдена");
+      if (b.yc) return answer("Для отмены откройте журнал YCLIENTS.", true);
       await answer();
       if (act === "cx") {
         const today = nowParts(this.shop.timezone, this.now()).date;

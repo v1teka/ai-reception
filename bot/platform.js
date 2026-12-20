@@ -19,6 +19,7 @@ const { importFromMap } = require("./setup");
 const { collectChecks, reviewShop } = require("./review");
 const { esc, plain, truncate, randomCode, slugify, sleep: realSleep } = require("./util");
 const { AvitoApi, AvitoLink } = require("./avito");
+const { YclientsApi, validId } = require("./yclients");
 
 const DAY = 86400000;
 const OWNER_COMMANDS = [
@@ -111,6 +112,7 @@ class Platform {
     this.now = now;
     this.sleep = sleep;
     this.fetchImpl = fetchImpl;
+    this.yclients = new YclientsApi({ token: cfg.yclientsToken, timeoutMs: cfg.yclientsTimeoutMs, fetchImpl });
     this.makeApi = makeApi || ((token) => new TelegramApi(token, { base: cfg.telegramApiBase, log }));
     this.dataDir = cfg.dataDir || path.dirname(cfg.dataFile);
     this.store = new Store(path.join(this.dataDir, "platform.json"), { log, defaults: defaultPlatformState, normalize: normalizePlatform });
@@ -469,6 +471,7 @@ class Platform {
     const app = this.apps.get(id);
     if (app) {
       await app.idle(5000).catch(() => {});
+      if (app.yclientsWriting.size) throw new Error("Сейчас создаётся запись. Повторите после её завершения.");
       app.stop();
     }
     this.apps.delete(id);
@@ -530,7 +533,7 @@ class Platform {
     const rec = this.state.venues[app.venueId];
     if (!rec) return;
     // Что проверить, только что показали в предпросмотре — здесь лишь то, без чего бот не работает
-    const checks = reviewShop(app.shop).filter((c) => c.level === "error");
+    const checks = app.state.yclients ? [] : reviewShop(app.shop).filter((c) => c.level === "error");
     if (this.isOwner(uid)) {
       const invite = this.adminInvite(rec.id, uid);
       return this.sendHtml(this.uiApi("console"), uid, this.createdText(rec, app, { checks, invite, title: "Заведение готово" }), this.createdKeyboard(rec));
@@ -557,11 +560,44 @@ class Platform {
       clientLink: this.clientLink(rec),
       admins,
       services: app?.shop.services.length || 0,
+      yclients: app?.state.yclients || null,
       conversations: app ? Object.keys(app.state.conversations).length : 0,
       bookings: app ? app.state.bookings.filter((b) => b.status === "active").length : 0,
       avito: this.avitoInfo(rec),
       createdAt: rec.createdAt,
     };
+  }
+
+  // Отдельно от shop: правка карточки, автоимпорт и смена бота не меняют подключение.
+  // Вызов только из панели владельца или локального сокета управления.
+  async setYclients(id, action) {
+    const app = this.apps.get(id);
+    if (!app) throw new Error("Нет такого заведения");
+    const current = app.state.yclients;
+    let next;
+    if (action === "off") {
+      next = null;
+    } else if (action === "test" || action === "live") {
+      if (!current) throw new Error("Сначала укажите ID филиала");
+      next = { ...current, mode: action, revision: randomCode() };
+    } else {
+      if (!validId(action)) throw new Error("Нужен числовой ID филиала YCLIENTS");
+      const companyId = String(action);
+      const services = await this.yclients.services(companyId);
+      const staff = await this.yclients.staff(companyId);
+      next = { companyId, mode: "test", revision: randomCode(), services: services.length, staff: staff.length };
+    }
+    if (this.apps.get(id) !== app || current !== app.state.yclients || app.store.closed) {
+      throw new Error("Настройки изменились. Откройте заведение заново.");
+    }
+    if (app.yclientsWriting.size) throw new Error("Сейчас создаётся запись. Повторите после её завершения.");
+    app.state.yclients = next;
+    // Убираем контакты, но помним, к какому предложению относится следующее «да».
+    for (const conv of Object.values(app.state.conversations)) {
+      if (conv.ycProposal) conv.ycProposal = { after: conv.ycProposal.after, invalid: true };
+    }
+    app.store.flush();
+    return next;
   }
 
   // ---------- владельцы и администраторы ----------

@@ -8,6 +8,7 @@ function defaultState() {
   return {
     version: 1,
     shop: demoShop(),
+    yclients: null, // { companyId, mode: "test" | "live", revision, services, staff } без токена
     bookings: [],
     conversations: {}, // id -> разговор с клиентом
     admins: {}, // telegram user id -> мастер/владелец

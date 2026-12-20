@@ -1,6 +1,8 @@
 // Ядро бота: маршрутизация апдейтов, разговоры с клиентами, ответы ИИ,
 // передача мастеру, Telegram Business, Авито, напоминания. Панель мастера — в console.js.
 const { generateReply, unansweredTail, replyIndex } = require("./assistant");
+const { YclientsApi, YclientsError } = require("./yclients");
+const { YclientsBooking, handoff: ycHandoff, reply: ycReply } = require("./yclients-booking");
 const { typingDuration, splitReply } = require("./typing");
 const { upcomingBookings, bookingLabel, minutesUntilStart } = require("./schedule");
 const { nowParts, fmtTime } = require("./time");
@@ -72,6 +74,8 @@ class App {
     this.now = now;
     this.sleep = sleep;
     this.fetchImpl = fetchImpl;
+    this.yclients = platform?.yclients || new YclientsApi({ token: cfg.yclientsToken, timeoutMs: cfg.yclientsTimeoutMs, fetchImpl });
+    this.yclientsWriting = new Set(); // диалоги с незавершённым book_record
     this.avito = null; // подключение Авито (avito.js, AvitoLink): его подключает платформа
     this.timers = new Map(); // id разговора -> таймер «дождаться, пока клиент допишет»
     this.busy = new Set(); // разговоры, по которым сейчас думает ИИ
@@ -493,6 +497,7 @@ class App {
     }
 
     if (transport.kind === "direct" && /^\/start(\s|$)/.test(msg.text || "")) {
+      delete conv.ycProposal;
       this.pushMessage(conv, { role: "client", text: "/start", mid: msg.message_id, service: true });
       this.save();
       if (this.botLeads(conv)) this.run(() => this.deliver(conv, this.greeting(), "bot"));
@@ -549,6 +554,10 @@ class App {
 
   greeting() {
     const s = this.shop;
+    if (this.state.yclients) {
+      const test = this.state.yclients.mode !== "live";
+      return `Здравствуйте! Это ${!s.demo && s.name || "онлайн-администратор"}. Подскажу по услугам и свободному времени.${test ? " Сейчас работает тестовая проверка без бронирования." : ""}`;
+    }
     if (s.greeting) return s.greeting;
     return `Здравствуйте! Это ${s.name || "наш барбершоп"} 💈 Подскажу по услугам и запишу на удобное время.${
       s.demo ? "\n\nЭто демо-версия: данные точки тестовые." : ""
@@ -569,6 +578,63 @@ class App {
   cancelScheduled(id) {
     clearTimeout(this.timers.get(id));
     this.timers.delete(id);
+  }
+
+  // Технические подробности идут владельцу платформы в его панель, даже если у
+  // заведения собственный бот. Краткое сообщение получают администраторы этой точки.
+  async notifyYclientsFailure(e, link, conv = null) {
+    const where = `${this.shop.name || "Заведение"} (${this.venueId || "основное"}), филиал ${link.companyId}`;
+    const heading = `⚠️ <b>YCLIENTS</b> · ${esc(where)}`;
+    const check = conv?.ycAttempt ? " Проверьте журнал перед повторной записью, результат создания неизвестен." : "";
+    const brief = `${heading}\nНе удалось получить ответ от YCLIENTS.${conv ? " Ответьте клиенту вручную." : ""}${check}`;
+    const details = [heading, `Режим ${link.mode}${conv ? " · диалог " + conv.id : ""} · ${new Date(this.now()).toISOString()}`,
+      esc(truncate(e.diagnostic(), 2200)), check].filter(Boolean).join("\n");
+    const staff = Object.values(this.state.admins).filter(a => this.role(a.id) === "admin");
+    await Promise.all([
+      this.platform ? this.platform.notifyOwners(details) : this.notifyOwners(details),
+      ...staff.map(a => this.notifyAdmin(a.id, brief, conv ? [[{ text: "💬 Переписка", callback_data: `c:open:${conv.id}` }]] : null, conv?.id)),
+    ]);
+  }
+
+  yclientsFailure(e, link, conv) {
+    if (e.status === 422 && e.code === 438) return ycReply("Эта услуга больше недоступна. Запись не создана. Подобрать другую?");
+    if (e.status === 422 && [433, 436, 437].includes(e.code)) {
+      return ycReply("Это время уже недоступно. Запись не создана. Подобрать другое время?");
+    }
+    if (e.status === 422 && e.code === 431) return ycReply("Не получилось проверить телефон. Уточните, пожалуйста, номер с кодом страны.");
+    if (e.code === 432 || e.code === 434) return ycHandoff("YCLIENTS требует подтверждения или ограничивает онлайн-запись. Помогите клиенту.");
+    this.run(() => this.notifyYclientsFailure(e, link, conv));
+    return ycHandoff(conv.ycAttempt
+      ? "YCLIENTS не подтвердил создание записи. Перед повтором обязательно проверьте журнал и ответьте клиенту."
+      : "Не удалось получить данные YCLIENTS. Ответьте клиенту вручную.");
+  }
+
+  async answerClient(conv, pending, options) {
+    const yc = this.state.yclients ? new YclientsBooking(this, conv) : null;
+    const proposal = conv.ycProposal;
+    delete conv.ycProposal;
+    if (conv.ycAttempt && (!yc || options.recheck || conv.status !== "waiting")) {
+      return ycHandoff("Результат записи в YCLIENTS неизвестен. Проверьте журнал и ответьте клиенту.");
+    }
+    // Учитываем только непосредственный ответ клиента на доставленное предложение.
+    // Реплики модели, реакции, старые «да» и повторное чтение диалога запись не создают.
+    if (proposal && pending.length === 1 && pending[0].seq === proposal.after + 1 && !options.recheck) {
+      const text = pending[0].text.trim();
+      if (/^нет[.!]?$/i.test(text)) return ycReply("Хорошо, запись не создаю.");
+      if (/^(да|подтверждаю|да,? подтверждаю)[.!]?$/i.test(text)) {
+        if (!yc || proposal.invalid) return ycReply("Условия записи изменились. Запись не создана. Подобрать время заново?");
+        try {
+          return await yc.confirm(proposal);
+        } catch (e) {
+          const failure = e instanceof YclientsError ? e : new YclientsError("Не удалось сохранить результат операции", { code: "STORAGE" });
+          return this.yclientsFailure(failure, yc.link, conv);
+        }
+      }
+    }
+    const result = await generateReply({ ...options, yc, conv, llm: this.llm, cfg: this.cfg, state: this.state,
+      shop: this.shop, now: this.now(), log: this.log });
+    if (result.kind === "yclients_error") return this.yclientsFailure(result.error, yc.link, conv);
+    return result;
   }
 
   async processConv(id) {
@@ -683,22 +749,19 @@ class App {
         const seen = conv.msgCount;
         // Отвечать не обязательно, если бот перечитывает переписку после мастера или клиент только поставил реакцию
         const silentOk = Boolean(asked.length) || pending.every((m) => m.reaction);
-        const result = await generateReply({
-          llm: this.llm,
-          cfg: this.cfg,
-          state: this.state,
-          shop: this.shop,
-          conv,
+        const result = await this.answerClient(conv, pending, {
           draft,
           recheck: Boolean(asked.length),
           silentOk,
           persona: this.secretaryOf(conv),
-          now: this.now(),
-          log: this.log,
         });
         for (const ef of result.effects) await this.onEffect(conv, ef);
         this.save();
         if (!this.botLeads(conv)) return; // мастер перехватил, пока ИИ думал
+        if (result.kind === "handoff" && result.yclients) {
+          await toMaster(conv, { reason: result.reason, hold: promised ? "" : HOLD_TEXT, ...re });
+          return;
+        }
 
         // Клиент дописал, пока ИИ думал или бот «печатал», — ответ мог устареть: не отправляем его,
         // а переписываем с учётом нового. Если ИИ уже записал или отменил запись, ответ о сделанном
@@ -707,7 +770,7 @@ class App {
         const outdated = () => canRedo && this.wroteSince(conv, seen);
         if (outdated()) {
           // Новый ответ заменяет прежний черновик. Не ответил (сбой, нужен мастер) — прежний остаётся.
-          if (result.kind === "reply") draft = { text: result.text, after: seen };
+          if (result.kind === "reply" && !result.proposal) draft = { text: result.text, after: seen };
           continue;
         }
 
@@ -767,7 +830,12 @@ class App {
           if (this.botLeads(conv)) await sendFailed(conv, question);
           return;
         }
-        draft = out.unsent ? { text: out.unsent, after: seen } : null;
+        if (result.proposal && !out.unsent && !out.stopped && conv.msgCount === seen + 1) {
+          conv.ycProposal = this.state.yclients?.revision === result.proposal.revision
+            ? { ...result.proposal, after: conv.msgCount } : { after: conv.msgCount, invalid: true };
+          this.save();
+        }
+        draft = out.unsent && !result.proposal ? { text: out.unsent, after: seen } : null;
         // следующий круг ответит на то, что клиент написал, пока бот думал или «печатал»
       }
       again = true;
@@ -901,6 +969,7 @@ class App {
   // silent — сообщение нетипичное, и ИИ позвал мастера молча: клиенту ничего не пишем (hold пустой), в карточке так
   // и сказано, а пока она ждёт мастера, ИИ молчит и о том, о чём клиент переспрашивает (assistant.js, dynamicPrompt).
   async handoff(conv, { reason, draft = "", confidence = null, error = false, hold = "", own = false, draftAfter = null, carried = null, question = null, lost = null, from = null, sendFailed = false, silent = false }) {
+    delete conv.ycProposal;
     this.cancelScheduled(conv.id);
     const prev = conv.status === "waiting" ? conv.handoff : null;
     const pending = this.pendingClientMessages(conv); // пока вопрос ждёт мастера — только то, что клиент написал после него
@@ -978,7 +1047,7 @@ class App {
     if (ef.type === "booked") {
       conv.session.booked = true;
       await this.notifyAdmins(
-        `🆕 <b>Новая запись</b> ${b.id}\n${esc(b.serviceName)} · ${esc(b.price)}\n🗓 ${esc(bookingLabel(b, today))} · мастер ${esc(
+        `🆕 <b>Новая запись</b> ${b.id}${b.yc ? " · YCLIENTS №" + esc(b.yc.recordId) : ""}\n${esc(b.serviceName)} · ${esc(b.price)}\n🗓 ${esc(bookingLabel(b, today))} · мастер ${esc(
           b.staffName
         )}\n👤 ${esc(b.client.name || conv.client.name)}${b.client.phone ? ` · ${esc(b.client.phone)}` : ""}${
           b.client.username ? ` · @${esc(b.client.username)}` : ""
@@ -986,7 +1055,7 @@ class App {
         [
           [
             { text: "💬 Переписка", callback_data: `c:open:${conv.id}` },
-            { text: "❌ Отменить запись", callback_data: `b:cx:${b.id}` },
+            ...(b.yc ? [] : [{ text: "❌ Отменить запись", callback_data: `b:cx:${b.id}` }]),
           ],
         ],
         conv.id
@@ -1009,6 +1078,7 @@ class App {
   // сообщения по-прежнему идут в настройку, а к клиенту он вернётся реплаем или «Писать сюда».
   // Настройку, которую давно не трогали (бросил на полпути), реплай клиенту отодвигает.
   async takeover(conv, adminId, { quiet = false, relay = true, keepSetup = false } = {}) {
+    delete conv.ycProposal;
     this.cancelScheduled(conv.id);
     if (conv.status === "waiting" && conv.handoff) conv.takenHandoff = conv.handoff;
     // С какого сообщения мастер ведёт диалог: отсюда бот перечитает переписку, когда её вернут (returnToBot)
@@ -1081,6 +1151,7 @@ class App {
     }
     // Для кнопки «Запомнить ответ»: вопрос, на который бот не смог, и ответ мастера
     if (taken) conv.lastQA = answer ? { q: taken.question, a: answer } : null;
+    if (answer && !this.yclientsWriting.has(conv.id)) delete conv.ycAttempt;
     conv.takenHandoff = null;
     this.save();
     for (const a of others) {
@@ -1336,6 +1407,9 @@ class App {
     const shop = this.shop;
     let changed = false;
     for (const b of upcomingBookings(this.state, shop, { now: this.now() })) {
+      // Подтверждение и напоминания для внешних записей ведёт YCLIENTS.
+      // Партнёрский ключ не даёт сверить внешние отмены перед отправкой.
+      if (b.yc) continue;
       if (b.remindedAt) continue;
       const left = minutesUntilStart(b, shop, this.now());
       if (left > this.cfg.reminderMinutes || left <= 0) continue;

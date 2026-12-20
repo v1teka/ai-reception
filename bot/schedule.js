@@ -182,6 +182,7 @@ function cancelBooking(state, bookingId, { clientKey, by = "client", now = Date.
   const b = state.bookings.find((x) => x.id === String(bookingId).toUpperCase() && x.status === "active");
   if (!b) return { ok: false, error: `Активной записи ${bookingId} нет.` };
   if (clientKey && b.client?.key !== clientKey) return { ok: false, error: "Это не ваша запись." };
+  if (b.yc) return { ok: false, error: "Запись в YCLIENTS. Отмену или перенос должен выполнить администратор в YCLIENTS." };
   b.status = "cancelled";
   b.cancelledAt = now;
   b.cancelledBy = by;
@@ -226,6 +227,7 @@ function bookingForTool(b, shop, now) {
 }
 
 module.exports = {
+  nextBookingId,
   dayHours,
   demoBusy,
   busyIntervals,
