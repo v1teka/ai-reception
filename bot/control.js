@@ -18,6 +18,7 @@ function venueLines(p, d) {
   lines.push(`  бот: ${d.bot.mode === "own" ? `свой @${d.bot.username}${d.bot.connected ? "" : " (недоступен — работает общий)"}` : `общий @${d.bot.username}`}`);
   lines.push(`  администраторы: ${d.admins.length ? d.admins.map((a) => `${a.name || "без имени"}${a.username ? ` @${a.username}` : ""} (${a.id})`).join(", ") : "нет"}`);
   if (d.avito) lines.push(`  Авито: ${d.avito.account || d.avito.userId || "аккаунт ещё не известен"}${d.avito.error ? ` — ⚠️ ${d.avito.error}` : ""}`);
+  if (d.yclients) lines.push(`  YCLIENTS: ${d.yclients.companyId}, ${d.yclients.mode} (ниже данные локальной карточки)`);
   lines.push(`  услуг: ${d.services} · переписок: ${d.conversations} · активных записей: ${d.bookings}`);
   return lines;
 }
@@ -219,6 +220,13 @@ const COMMANDS = {
       result: { username: me.username },
       text: `Бот панели — @${me.username}: в @${p.sharedMe.username} теперь все клиенты, а панель мастера и заведения — в @${me.username}. Мастерам точек бот написал об этом.`,
     };
+  },
+
+  async yclients(p, [ref, action], opts) {
+    const rec = need(p, ref);
+    if (["live", "off"].includes(action) && opts.yes !== true) throw new Error("Подтвердите смену режима параметром --yes");
+    const yc = action ? await p.setYclients(rec.id, action) : p.describe(rec).yclients;
+    return { result: yc, text: `${rec.id} · YCLIENTS · ${yc ? `филиал ${yc.companyId}, режим ${yc.mode}` : "выключен"}` };
   },
 
   // avito — у каких заведений подключён Авито; avito <заведение> <client_id> <client_secret> — подключить;

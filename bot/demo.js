@@ -10,20 +10,25 @@ const label = (name, n = 60) => truncate(oneLine(name), n);
 const back = (p) => [p.btn("◀️ Пользователи", "demo:users")];
 
 function demoButtons(p, rec) {
-  const split = p.sharedConsole && p.isShared(p.apps.get(rec.id));
+  const app = p.apps.get(rec.id);
+  const split = p.sharedConsole && p.isShared(app);
+  const live = app?.state.yclients?.mode === "live";
   return [
     [{ text: split ? "👀 Открыть как клиент" : "🔗 Открыть бота", url: p.clientLink(rec) }],
-    [p.btn("📤 Поделиться демо", `demo:share:${rec.id}`)],
+    [p.btn(live ? "📤 Поделиться ссылкой на запись" : "📤 Поделиться демо", `demo:share:${rec.id}`)],
   ];
 }
 
 function shareDemo(p, api, owner, rec) {
   const link = p.clientLink(rec);
+  const yc = p.apps.get(rec.id).state.yclients;
   const text = [
     `<b>${esc(label(p.venueName(rec.id), 120))}</b>`,
     "",
     "Попробуйте ИИ-администратора в роли клиента. Спросите об услугах, ценах и свободном времени.",
-    "Это демо. Подтверждённая запись займёт время в расписании.",
+    yc ? (yc.mode === "live" ? "Это рабочий режим. Подтверждение создаст настоящую запись в YCLIENTS."
+      : "Это тестовый режим. Можно проверить реальное свободное время без создания записи.")
+      : "Это демо. Подтверждённая запись займёт время в расписании.",
     "",
     esc(link),
   ];

@@ -364,14 +364,24 @@ function serviceLine(shop, s, withId) {
 }
 
 // Блок для системного промпта ассистента
-function renderForPrompt(shop) {
+function renderForPrompt(shop, { yclients = false } = {}) {
   const lines = [];
+  if (yclients && shop.demo) return "Название и адрес не указаны. Для каталога и записи используй YCLIENTS.";
   lines.push(`Название: ${shop.name || "(не указано)"}`);
   if (shop.description) lines.push(`О точке: ${shop.description}`);
   if (shop.city || shop.address) lines.push(`Адрес: ${[shop.city, shop.address].filter(Boolean).join(", ")}`);
   if (shop.phone) lines.push(`Телефон: ${shop.phone}`);
   if (shop.site) lines.push(`Сайт: ${shop.site}`);
   if (shop.mapUrl) lines.push(`Карточка на картах: ${shop.mapUrl}`);
+  if (yclients) {
+    if (hoursKnown(shop)) lines.push(`Справочные часы работы: ${hoursText(shop)}. По ним не определяй доступность записи.`);
+    if (shop.knowledge.length) {
+      lines.push("Справочные заметки администратора (для вопросов вне каталога и записи):");
+      for (const k of shop.knowledge) lines.push(`- ${k.text}`);
+    }
+    lines.push("Услуги, цены, мастера и сеансы — только из инструментов YCLIENTS. Они имеют приоритет над описанием, заметками, картами, объявлениями и историей.");
+    return lines.join("\n");
+  }
   lines.push(
     hoursKnown(shop)
       ? `График работы: ${hoursText(shop)}`

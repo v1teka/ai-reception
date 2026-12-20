@@ -34,6 +34,9 @@ function loadConfig(env = process.env) {
     telegramApiBase: env.TELEGRAM_API_BASE || "https://api.telegram.org",
     ownerIds: ids(env.OWNER_IDS),
     adminIds: ids(env.ADMIN_IDS),
+    yclientsToken: (env.YCLIENTS_PARTNER_TOKEN || "").trim(),
+    yclientsAppToken: (env.YCLIENTS_APP_TOKEN || "").trim(),
+    yclientsTimeoutMs: num(env.YCLIENTS_TIMEOUT_MS, 8000),
 
     apiType, apiKey, endpoint,
     reasoningEffort: env.LLM_REASONING_EFFORT?.trim(),

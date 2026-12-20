@@ -6,6 +6,7 @@ const { extractMapUrl, mapOf } = require("./maps");
 const { checkLines, hasErrors } = require("./review");
 const { esc, truncate } = require("./util");
 const { demoButtons, onDemoCallback, showClients } = require("./demo");
+const { validId, YclientsError } = require("./yclients");
 
 const TOKEN_RE = /\d{5,}:[A-Za-z0-9_-]{30,}/;
 
@@ -68,6 +69,25 @@ const methods = {
     if (mode === "find-client") {
       this.setMode(uid, null);
       if (this.sharedConsole && source === "console") await showClients(this, api, uid, null, 0, text.trim());
+      return true;
+    }
+    if (mode.startsWith("yc:")) {
+      const [, id, revision] = mode.split(":");
+      const cancel = [[this.btn("Отмена", `yc:${id}`)]];
+      if (!validId(text.trim())) {
+        await this.sendHtml(api, uid, "Пришлите только числовой ID филиала YCLIENTS.", cancel);
+        return true;
+      }
+      this.setMode(uid, null);
+      this.run(async () => {
+        try {
+          if (revision !== (this.apps.get(id)?.state.yclients?.revision || "-")) throw new Error("Настройки уже изменились.");
+          await this.setYclients(id, text.trim());
+          await this.showYclients(uid, id, api);
+        } catch (e) {
+          await this.sendHtml(api, uid, `⚠️ Не удалось подключить филиал ${text.trim()}.\n${esc(e instanceof YclientsError ? e.diagnostic() : e.message)}`, cancel);
+        }
+      });
       return true;
     }
     if (mode === "await_venue") {
@@ -221,20 +241,27 @@ const methods = {
 
   // ---------- списки и карточка заведения ----------
 
-  async showVenues(uid, api, cq) {
+  async showVenues(uid, api, cq, page = 0) {
     const list = this.venueList();
+    const pages = Math.max(1, Math.ceil(list.length / 20));
+    page = Number.isSafeInteger(page) ? Math.min(pages - 1, Math.max(0, page)) : 0;
+    const visible = list.slice(page * 20, page * 20 + 20);
     const cur = this.userVenue(uid);
     const lines = [`🏪 <b>Заведения</b> · ${list.length}`, ""];
-    for (const rec of list.slice(0, 40)) {
+    for (const rec of visible) {
       const d = this.describe(rec);
       const bot = d.bot.mode === "own" ? `свой бот @${esc(d.bot.username)}` : `?start=${esc(rec.slug)}`;
       const admins = d.admins.length ? `админов: ${d.admins.length}` : "без администратора";
-      lines.push(`${rec.id === cur ? "▶️" : "•"} <b>${esc(d.name)}</b>${d.default ? " · основное" : ""} · ${bot} · ${admins}`);
+      lines.push(`${rec.id === cur ? "▶️" : "•"} <b>${esc(truncate(d.name, 60))}</b>${d.default ? " · основное" : ""} · ${bot} · ${admins}`);
     }
-    if (list.length > 40) lines.push(`…и ещё ${list.length - 40}: полный список — node bot/cli.js list на сервере`);
+    if (pages > 1) lines.push(`Страница ${page + 1} из ${pages}`);
     lines.push("", "<i>Новое заведение — кнопка ниже или команда /new со ссылкой на карточку в Яндекс.Картах или 2ГИС.</i>");
     if (this.sharedConsole) lines.push(`<i>Клиенты пишут в @${esc(this.sharedMe.username)}, панель мастера — здесь, в @${esc(this.sharedConsoleMe.username)}.</i>`);
-    const kb = list.slice(0, 40).map((rec) => [this.btn(`${rec.id === cur ? "▶️ " : ""}${truncate(this.venueName(rec.id), 40)}`, `v:${rec.id}`)]);
+    const kb = visible.map((rec) => [this.btn(`${rec.id === cur ? "▶️ " : ""}${truncate(this.venueName(rec.id), 40)}`, `v:${rec.id}`)]);
+    const nav = [];
+    if (page > 0) nav.push(this.btn("‹ Назад", `list:${page - 1}`));
+    if (page + 1 < pages) nav.push(this.btn("Далее ›", `list:${page + 1}`));
+    if (nav.length) kb.push(nav);
     kb.push([this.btn("➕ Новое заведение", "new")]);
     kb.push([this.btn("👥 Пользователи", "demo:users")]);
     kb.push([this.btn("🛠 Бот панели", "panel")]);
@@ -249,7 +276,9 @@ const methods = {
     const s = app.shop;
     const lines = [`🏪 <b>${esc(d.name)}</b>${d.default ? " · основное" : ""}${s.demo ? " <i>(демо-данные)</i>" : ""}`];
     if (s.city || s.address) lines.push(`📍 ${esc([s.city, s.address].filter(Boolean).join(", "))}`);
-    lines.push(`✂️ Услуг: ${d.services} · 💬 переписок: ${d.conversations} · 📅 записей: ${d.bookings}`);
+    const yc = d.yclients;
+    if (yc) lines.push(`YCLIENTS · филиал ${yc.companyId} · ${yc.mode === "live" ? "рабочий" : "тестовый"} режим`);
+    lines.push(`✂️ ${yc ? "Услуг при подключении" : "Услуг"}: ${yc?.services ?? d.services} · 💬 переписок: ${d.conversations} · 📅 записей: ${d.bookings}`);
     lines.push(
       d.admins.length
         ? `👤 Администраторы: ${d.admins.map((a) => `${esc(a.name || "без имени")}${a.username ? ` @${esc(a.username)}` : ""}`).join(", ")}`
@@ -263,6 +292,7 @@ const methods = {
       ...demoButtons(this, rec),
       [this.btn("💈 Панель заведения", `open:${id}`), this.btn("🔗 Ссылка администратору", `inv:${id}`)],
       [this.btn("👤 Администраторы", `adm:${id}`), this.btn("🤖 Отдельный бот", `bot:${id}`)],
+      [this.btn("📅 YCLIENTS", `yc:${id}`)],
     ];
     if (this.sharedConsole && this.isShared(app) && rec.bot.mode === "shared") {
       kb.push([this.btn("🧹 Начать своё демо заново", `demo:reset:${id}`)]);
@@ -270,6 +300,30 @@ const methods = {
     if (!d.default) kb.push([this.btn("⭐ Сделать основным", `def:${id}`), this.btn("🗑 Удалить", `del:${id}`)]);
     kb.push([this.btn("◀️ Заведения", "list")]);
     if (d.default) lines.push("", "<i>Основное заведение: в него попадает тот, кто открыл бота без ссылки заведения.</i>");
+    return this.ownerShow(api, uid, lines.join("\n"), kb, cq);
+  },
+
+  async showYclients(uid, id, api, cq) {
+    const yc = this.apps.get(id)?.state.yclients;
+    const lines = [`📅 <b>YCLIENTS · ${esc(this.venueName(id))}</b>`, ""];
+    const kb = [];
+    if (yc) {
+      const live = yc.mode === "live";
+      lines.push(`Филиал <code>${yc.companyId}</code> · <b>${live ? "Рабочий" : "Тестовый"} режим</b>`,
+        `При подключении — услуг ${yc.services}, мастеров ${yc.staff}.`,
+        "Услуги, цены, мастера и свободное время запрашиваются в YCLIENTS.",
+        live ? "Бот создаёт и переносит записи после подтверждения клиентом." : "Бот проверяет доступность через book_check. Журнал не меняется.");
+      lines.push(this.yclients.canCancel
+        ? "Ключ приложения задан. Для отмены нужны права просмотра и удаления записей в филиале."
+        : "Отмены принимает администратор. Для автоматической отмены задайте YCLIENTS_APP_TOKEN на сервере.");
+      kb.push([live ? this.btn("Переключить в тестовый", `yctest:${id}:${yc.revision}`)
+        : this.btn("Включить рабочий режим", `yclive:${id}:${yc.revision}`)]);
+      kb.push([this.btn("Сменить филиал", `ycid:${id}`), this.btn("Отключить", `ycoff:${id}:${yc.revision}`)]);
+    } else {
+      lines.push("Филиал не подключён. После подключения бот начнёт с тестового режима.");
+      kb.push([this.btn("Указать ID филиала", `ycid:${id}`)]);
+    }
+    kb.push([this.btn("◀️ Заведение", `v:${id}`)]);
     return this.ownerShow(api, uid, lines.join("\n"), kb, cq);
   },
 
@@ -381,10 +435,43 @@ const methods = {
     switch (act) {
       case "list":
         await answer();
-        return this.showVenues(uid, api, cq);
+        return this.showVenues(uid, api, cq, Number(id));
       case "v":
         await answer();
         return this.showVenue(uid, id, api, cq);
+      case "yc":
+        await answer();
+        return this.showYclients(uid, id, api, cq);
+      case "ycid": {
+        await answer();
+        const yc = this.apps.get(id)?.state.yclients;
+        this.setMode(uid, `yc:${id}:${yc?.revision || "-"}`);
+        return this.sendHtml(api, uid, `Пришлите числовой ID филиала YCLIENTS для <b>${esc(this.venueName(id))}</b>. Проверю услуги и мастеров. После успешной проверки включится тестовый режим.`, [[this.btn("Отмена", `yc:${id}`)]]);
+      }
+      case "yclive":
+      case "ycoff":
+      case "ycconfirm":
+      case "ycdisable":
+      case "yctest": {
+        const yc = this.apps.get(id)?.state.yclients;
+        if (!yc || !arg || yc.revision !== arg) return answer("Настройки уже изменились. Откройте заведение заново.", true);
+        if (act === "yclive" || act === "ycoff") {
+          await answer();
+          const live = act === "yclive";
+          return this.ownerShow(api, uid, [
+            `<b>${esc(this.venueName(id))}</b> · филиал ${yc.companyId}`,
+            live ? "Включить рабочий режим? После подтверждения клиентом бот сможет создавать и переносить реальные записи в YCLIENTS, а с правами приложения — отменять их."
+              : "Отключить YCLIENTS и вернуться к локальному расписанию? Существующие брони в YCLIENTS сохранятся.",
+          ].join("\n"), [[this.btn(live ? "Да, создавать записи" : "Да, отключить", `${live ? "ycconfirm" : "ycdisable"}:${id}:${arg}`)], [this.btn("Назад", `yc:${id}`)]], cq);
+        }
+        try {
+          await this.setYclients(id, { ycconfirm: "live", ycdisable: "off", yctest: "test" }[act]);
+        } catch (e) {
+          return answer(e.message, true);
+        }
+        await answer();
+        return this.showYclients(uid, id, api, cq);
+      }
       case "new":
         await answer();
         this.setMode(uid, "await_venue");
