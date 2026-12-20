@@ -1,8 +1,8 @@
 // Один ход разговора или один просмотр расписания. Каталоги переиспользуем только
 // внутри этого хода, доступность получаем заново даже при подтверждении.
-const { YclientsError, validId } = require("./yclients");
-const { nextBookingId, bookingLabel } = require("./schedule");
-const { nowParts, addDays, isDate, parseTime, fmtDateRelative, fmtDate, fmtDuration } = require("./time");
+const { YclientsError, validId, timestamp } = require("./yclients");
+const { nextBookingId, bookingLabel, minutesUntilStart } = require("./schedule");
+const { nowParts, addDays, isDate, parseTime, fmtTime, fmtDateRelative, fmtDate, fmtDuration } = require("./time");
 const { clamp, oneLine, truncate } = require("./util");
 
 const reply = (text, extra = {}) => ({ kind: "reply", text, effects: [], ...extra });
@@ -27,6 +27,27 @@ function phoneOf(value) {
   if (digits.length === 10 && digits.startsWith("9")) digits = "7" + digits;
   if (digits.length === 11 && digits.startsWith("8")) digits = "7" + digits.slice(1);
   return /^[1-9]\d{9,14}$/.test(digits) ? digits : "";
+}
+
+// Перед удалением проверяем исходную запись в журнале. Изменённые вручную,
+// оплаченные и групповые визиты должен разобрать администратор.
+function cancellable(record, booking) {
+  const flag = v => [1, "1", true].includes(v);
+  return String(record.staff_id) === booking.staffId &&
+    record.services?.length === 1 && String(record.services[0]?.id) === booking.serviceId &&
+    timestamp(record.datetime) === timestamp(booking.datetime) &&
+    phoneOf(record.client?.phone) === booking.client.phone && Boolean(booking.client.phone) &&
+    [0, "0", false].includes(record.deleted) && [0, 2].includes(Number(record.attendance)) &&
+    Number(record.clients_count) === 1 && !Number(record.activity_id) &&
+    ![record.paid_full, record.prepaid, record.prepaid_confirmed, record.is_update_blocked].some(flag) &&
+    !record.finance_transactions?.length && !record.goods_transactions?.length;
+}
+
+function slotDetails({ service, person, appointment, durationMin, date, time }) {
+  return {
+    service_id: service.id, staff_id: person.id, date, time, durationMin,
+    serviceName: service.name, staffName: person.name, price: service.price, datetime: appointment.datetime,
+  };
 }
 
 // Только переданные клиентом контакты. Не отправляем в CRM выдуманные адреса или телефоны точки.
@@ -142,7 +163,8 @@ class YclientsBooking {
         return { staff: await this.staff(input.service_id) };
       case "get_free_slots": return this.freeSlots(input);
       case "create_booking": return this.prepare(input);
-      case "cancel_booking": return { finish: handoff("Отмена или перенос — проверьте запись и измените её в YCLIENTS.") };
+      case "cancel_booking": return this.prepareChange("cancel", input);
+      case "reschedule_booking": return this.prepareChange("move", input);
       default: return problem("Неизвестный инструмент.");
     }
   }
@@ -163,8 +185,7 @@ class YclientsBooking {
     if (!contact) return problem("Уточни у клиента имя, телефон и email для записи. Используй только его контакты.");
     if (!(slot.durationMin > 0)) return { finish: handoff("Для выбранного сеанса YCLIENTS не вернул длительность. Запись не создана.") };
     const proposal = {
-      revision: link.revision, service_id: service.id, staff_id: person.id, date, time, contact,
-      serviceName: service.name, staffName: person.name, price: service.price, datetime: appointment.datetime, durationMin: slot.durationMin,
+      action: "create", revision: link.revision, ...slotDetails(slot), contact,
       comment: clean(input.comment || "", 300), expires: app.now() + 15 * 60000,
     };
     return { finish: reply(
@@ -173,31 +194,103 @@ class YclientsBooking {
     ) };
   }
 
+  // ID записи YCLIENTS не принимаем от модели или клиента. Только локальный
+  // номер из этого диалога, текущий филиал и ещё не начавшийся визит.
+  ownedBooking(id) {
+    const { app, conv } = this;
+    const b = app.state.bookings.find(item => item.id === String(id).toUpperCase());
+    if (!b || b.source !== "yclients" || b.status !== "active" || b.client?.key !== conv.id ||
+        b.yc?.companyId !== this.company || !validId(b.yc.recordId) ||
+        !validId(b.staffId) || !validId(b.serviceId) ||
+        (b.client.tgId != null && String(b.client.tgId) !== String(conv.client.id))) return null;
+    const upcoming = b.datetime ? timestamp(b.datetime) > app.now() : minutesUntilStart(b, app.shop, app.now()) > 0;
+    return upcoming ? b : null;
+  }
+
+  async prepareChange(action, { booking_id, date, time }) {
+    const { conv, app, link } = this;
+    const b = this.ownedBooking(booking_id);
+    if (conv.ycAttempt || !b || link.mode !== "live") {
+      return { finish: handoff("Проверьте исходную запись и запрос клиента в YCLIENTS. Изменения не отправлены.") };
+    }
+    const original = `${b.serviceName}, ${bookingLabel(b, this.today)}, мастер ${b.staffName}`;
+    const proposal = {
+      action, revision: link.revision, expires: app.now() + 15 * 60000,
+      bookingId: b.id, recordId: b.yc.recordId, oldDate: b.date, oldStart: b.start,
+      service_id: b.serviceId, staff_id: b.staffId,
+    };
+    if (action === "cancel") {
+      if (!this.api.canCancel) return { finish: handoff("Клиент просит отмену. В этом филиале её нужно оформить вручную в YCLIENTS.") };
+      return { finish: reply(`Отменить запись? ${original}. Для отмены ответьте «Да».`, { proposal }) };
+    }
+    if (date === b.date && parseTime(time) === b.start) {
+      return { finish: reply("Это время уже указано в записи. На какое другое время перенести?") };
+    }
+    const slot = await this.slot({ ...proposal, date, time });
+    if (slot.error) return problem("Перенос не выполнен. Уточни другое время через get_free_slots у того же мастера.");
+    if (slot.durationMin !== b.durationMin || slot.service.name !== b.serviceName || slot.person.name !== b.staffName) {
+      return { finish: handoff("В YCLIENTS изменились условия визита. Проверьте перенос вручную.") };
+    }
+    const price = slot.service.price ? ", " + slot.service.price : "";
+    return { finish: reply(
+      `Сейчас у вас запись на ${original}. Перенести на ${fmtDate(date)} в ${time}${price}? Для переноса ответьте «Да».`,
+      { proposal: { ...proposal, ...slotDetails(slot) } }
+    ) };
+  }
+
   async confirm(proposal) {
     const { app, conv, link } = this;
+    const { action, bookingId, date, time } = proposal;
+    const b = action === "create" ? null : this.ownedBooking(bookingId);
     const current = () => app.state.yclients === link && link.mode === "live" && proposal.revision === link.revision &&
       proposal.expires > app.now() && conv.msgCount === this.seen && app.botLeads(conv) && !app.store.closed &&
-      app.conv(conv.id) === conv && !conv.ycAttempt;
-    const changed = () => reply("Условия записи изменились. Запись не создана. Подобрать время заново?");
+      app.conv(conv.id) === conv && !conv.ycAttempt &&
+      (action === "create" || (b && ["move", "cancel"].includes(action) && this.ownedBooking(bookingId) === b &&
+        b.yc.recordId === proposal.recordId && b.date === proposal.oldDate && b.start === proposal.oldStart &&
+        b.serviceId === proposal.service_id && b.staffId === proposal.staff_id));
+    const changed = () => reply(action === "create"
+      ? "Условия записи изменились. Запись не создана. Подобрать время заново?"
+      : "Условия изменились или подтверждение устарело. Запись осталась без изменений. Проверить ещё раз?");
     if (!current()) return changed();
-    const slot = await this.slot(proposal);
-    if (slot.error) return reply("Это время уже недоступно. Запись не создана. Подобрать другое время?");
-    const { service, person, appointment, date, time, durationMin } = slot;
-    if (service.name !== proposal.serviceName || service.price !== proposal.price || person.name !== proposal.staffName ||
-        durationMin !== proposal.durationMin || appointment.datetime !== proposal.datetime || !current()) return changed();
-    const duplicate = app.state.bookings.find(b => b.status === "active" && b.yc?.companyId === this.company &&
-      b.client?.key === conv.id && b.date === date && b.start === parseTime(time));
-    if (duplicate) return reply("У вас уже есть запись на это время.");
-    const { contact, comment } = proposal;
-    let recordId;
+
+    if (action === "cancel") {
+      if (!this.api.canCancel) return handoff("Проверьте отмену в YCLIENTS вручную.");
+      const record = await this.api.getRecord(this.company, b.yc.recordId, this.deadline);
+      if (!cancellable(record, b)) return handoff("Параметры или статус визита в YCLIENTS требуют ручной проверки. Отмена не отправлена.");
+    } else {
+      const slot = await this.slot(proposal);
+      if (slot.error) return reply(action === "move"
+        ? "Новое время уже недоступно. Запись не переносилась. Подобрать другое время?"
+        : "Это время уже недоступно. Запись не создана. Подобрать другое время?");
+      if (Object.entries(slotDetails(slot)).some(([key, value]) => proposal[key] !== value)) return changed();
+      const duplicate = app.state.bookings.find(other => other !== b && other.status === "active" &&
+        other.yc?.companyId === this.company && other.client?.key === conv.id && other.date === date && other.start === parseTime(time));
+      if (duplicate) return reply("У вас уже есть запись на это время.");
+    }
+    if (!current()) return changed();
+
+    // Маркер записываем на диск непосредственно перед отправкой, после ожидания
+    // очереди. При потере ответа ни повтор «Да», ни перезапуск не повторят вызов.
+    const beforeSend = () => {
+      if (!current()) throw new YclientsError("Изменились условия подтверждения", { code: "STALE" });
+      conv.ycAttempt = {
+        action, companyId: this.company, recordId: b?.yc.recordId, date: date ?? b.date, time: time ?? fmtTime(b.start),
+        staffId: proposal.staff_id, serviceId: proposal.service_id, at: app.now(),
+      };
+      app.store.flush();
+    };
     app.yclientsWriting.add(conv.id);
     try {
-      recordId = await this.api.record(this.company, appointment, { ...contact, comment }, this.deadline, () => {
-        if (!current()) throw new YclientsError("Изменились условия подтверждения", { code: "STALE" });
-        // До POST сохраняем маркер. После потери ответа или перезапуска не повторяем запрос автоматически.
-        conv.ycAttempt = { companyId: this.company, date, time, staffId: person.id, serviceId: service.id, at: app.now() };
+      const result = await this.applyChange(proposal, b, beforeSend);
+      const attempt = conv.ycAttempt;
+      delete conv.ycAttempt;
+      try {
         app.store.flush();
-      });
+      } catch (e) {
+        conv.ycAttempt = attempt;
+        throw e;
+      }
+      return result;
     } catch (e) {
       if (e.code === "STALE") return changed();
       if (e.status >= 400 && e.status < 500 && e.status !== 408) delete conv.ycAttempt;
@@ -205,20 +298,42 @@ class YclientsBooking {
     } finally {
       app.yclientsWriting.delete(conv.id);
     }
+  }
+
+  async applyChange(proposal, b, beforeSend) {
+    const { app, conv } = this;
+    const { action, date, time, durationMin, datetime, contact, comment } = proposal;
+    if (action === "cancel") {
+      await this.api.cancel(this.company, b.yc.recordId, this.deadline, beforeSend);
+      Object.assign(b, { status: "cancelled", cancelledBy: "client", cancelledAt: app.now() });
+      return reply(`Запись отменена. ${b.serviceName}, ${bookingLabel(b, this.today)}, мастер ${b.staffName}.`,
+        { effects: [{ type: "cancelled", booking: b }] });
+    }
+    const details = {
+      date, start: parseTime(time), datetime, durationMin, price: proposal.price,
+      serviceId: proposal.service_id, serviceName: proposal.serviceName,
+      staffId: proposal.staff_id, staffName: proposal.staffName,
+    };
+    if (action === "move") {
+      const from = bookingLabel(b, this.today);
+      await this.api.reschedule(this.company, b.yc.recordId, datetime, this.deadline, beforeSend);
+      Object.assign(b, details, { rescheduledAt: app.now() });
+      return reply(`Запись перенесена. ${b.serviceName}, ${bookingLabel(b, this.today)}, мастер ${b.staffName}.`,
+        { effects: [{ type: "rescheduled", booking: b, from }] });
+    }
+    const appointment = { id: 1, services: [Number(details.serviceId)], staff_id: Number(details.staffId), datetime };
+    const recordId = await this.api.record(this.company, appointment, { ...contact, comment }, this.deadline, beforeSend);
     const booking = {
       id: nextBookingId(app.state), status: "active", source: "yclients", createdAt: app.now(),
-      yc: { companyId: this.company, recordId }, date, start: parseTime(time), durationMin,
-      staffId: person.id, staffName: person.name, serviceId: service.id, serviceName: service.name, price: service.price,
+      yc: { companyId: this.company, recordId }, ...details,
       client: { key: conv.id, name: contact.fullname, phone: contact.phone, tgId: conv.client.id, username: conv.client.username },
       comment,
     };
     app.state.bookings.push(booking);
-    delete conv.ycAttempt;
     conv.knownName = contact.fullname;
     conv.phone = contact.phone;
-    app.store.flush();
     const address = app.shop.demo ? "" : [app.shop.city, app.shop.address].filter(Boolean).join(", ");
-    return reply(`Вы записаны. ${service.name}, ${bookingLabel(booking, this.today)}, мастер ${person.name}.${address ? " " + address : ""}`,
+    return reply(`Вы записаны. ${booking.serviceName}, ${bookingLabel(booking, this.today)}, мастер ${booking.staffName}.${address ? " " + address : ""}`,
       { effects: [{ type: "booked", booking }] });
   }
 }

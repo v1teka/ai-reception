@@ -74,8 +74,8 @@ class App {
     this.now = now;
     this.sleep = sleep;
     this.fetchImpl = fetchImpl;
-    this.yclients = platform?.yclients || new YclientsApi({ token: cfg.yclientsToken, timeoutMs: cfg.yclientsTimeoutMs, fetchImpl });
-    this.yclientsWriting = new Set(); // диалоги с незавершённым book_record
+    this.yclients = platform?.yclients || new YclientsApi({ token: cfg.yclientsToken, appToken: cfg.yclientsAppToken, timeoutMs: cfg.yclientsTimeoutMs, fetchImpl });
+    this.yclientsWriting = new Set(); // диалоги с незавершённой операцией в журнале
     this.avito = null; // подключение Авито (avito.js, AvitoLink): его подключает платформа
     this.timers = new Map(); // id разговора -> таймер «дождаться, пока клиент допишет»
     this.busy = new Set(); // разговоры, по которым сейчас думает ИИ
@@ -585,7 +585,7 @@ class App {
   async notifyYclientsFailure(e, link, conv = null) {
     const where = `${this.shop.name || "Заведение"} (${this.venueId || "основное"}), филиал ${link.companyId}`;
     const heading = `⚠️ <b>YCLIENTS</b> · ${esc(where)}`;
-    const check = conv?.ycAttempt ? " Проверьте журнал перед повторной записью, результат создания неизвестен." : "";
+    const check = conv?.ycAttempt ? " Проверьте журнал перед повтором, результат операции неизвестен." : "";
     const brief = `${heading}\nНе удалось получить ответ от YCLIENTS.${conv ? " Ответьте клиенту вручную." : ""}${check}`;
     const details = [heading, `Режим ${link.mode}${conv ? " · диалог " + conv.id : ""} · ${new Date(this.now()).toISOString()}`,
       esc(truncate(e.diagnostic(), 2200)), check].filter(Boolean).join("\n");
@@ -597,15 +597,18 @@ class App {
   }
 
   yclientsFailure(e, link, conv) {
-    if (e.status === 422 && e.code === 438) return ycReply("Эта услуга больше недоступна. Запись не создана. Подобрать другую?");
-    if (e.status === 422 && [433, 436, 437].includes(e.code)) {
+    if (e.method === "PUT" && e.status === 422 && [433, 436, 437].includes(e.code)) {
+      return ycReply("Новое время уже недоступно. Запись не переносилась. Подобрать другое время?");
+    }
+    if (e.method === "POST" && e.status === 422 && e.code === 438) return ycReply("Эта услуга больше недоступна. Запись не создана. Подобрать другую?");
+    if (e.method === "POST" && e.status === 422 && [433, 436, 437].includes(e.code)) {
       return ycReply("Это время уже недоступно. Запись не создана. Подобрать другое время?");
     }
     if (e.status === 422 && e.code === 431) return ycReply("Не получилось проверить телефон. Уточните, пожалуйста, номер с кодом страны.");
     if (e.code === 432 || e.code === 434) return ycHandoff("YCLIENTS требует подтверждения или ограничивает онлайн-запись. Помогите клиенту.");
     this.run(() => this.notifyYclientsFailure(e, link, conv));
     return ycHandoff(conv.ycAttempt
-      ? "YCLIENTS не подтвердил создание записи. Перед повтором обязательно проверьте журнал и ответьте клиенту."
+      ? "YCLIENTS не подтвердил операцию. Перед повтором обязательно проверьте журнал и ответьте клиенту."
       : "Не удалось получить данные YCLIENTS. Ответьте клиенту вручную.");
   }
 
@@ -620,9 +623,9 @@ class App {
     // Реплики модели, реакции, старые «да» и повторное чтение диалога запись не создают.
     if (proposal && pending.length === 1 && pending[0].seq === proposal.after + 1 && !options.recheck) {
       const text = pending[0].text.trim();
-      if (/^нет[.!]?$/i.test(text)) return ycReply("Хорошо, запись не создаю.");
+      if (/^нет[.!]?$/i.test(text)) return ycReply(proposal.action === "create" ? "Хорошо, запись не создаю." : "Хорошо, ничего не меняю.");
       if (/^(да|подтверждаю|да,? подтверждаю)[.!]?$/i.test(text)) {
-        if (!yc || proposal.invalid) return ycReply("Условия записи изменились. Запись не создана. Подобрать время заново?");
+        if (!yc || proposal.invalid) return ycReply("Условия записи изменились. Никаких действий не выполнено. Проверить ещё раз?");
         try {
           return await yc.confirm(proposal);
         } catch (e) {
@@ -1060,9 +1063,15 @@ class App {
         ],
         conv.id
       );
+    } else if (ef.type === "rescheduled") {
+      conv.session.booked = true;
+      await this.notifyAdmins(
+        `🗓 <b>Клиент перенёс запись</b> ${b.id} · YCLIENTS №${esc(b.yc.recordId)}\n${esc(b.serviceName)} · ${esc(b.staffName)}\nБыло — ${esc(ef.from)}\nСтало — ${esc(bookingLabel(b, today))}\n👤 ${esc(b.client.name || conv.client.name)}`,
+        [[{ text: "💬 Переписка", callback_data: `c:open:${conv.id}` }]], conv.id
+      );
     } else if (ef.type === "cancelled") {
       await this.notifyAdmins(
-        `❌ <b>Клиент отменил запись</b> ${b.id}\n${esc(b.serviceName)} · ${esc(bookingLabel(b, today))} · ${esc(b.staffName)}\n👤 ${esc(
+        `❌ <b>Клиент отменил запись</b> ${b.id}${b.yc ? " · YCLIENTS №" + esc(b.yc.recordId) : ""}\n${esc(b.serviceName)} · ${esc(bookingLabel(b, today))} · ${esc(b.staffName)}\n👤 ${esc(
           b.client.name || conv.client.name
         )}`,
         [[{ text: "💬 Переписка", callback_data: `c:open:${conv.id}` }]],

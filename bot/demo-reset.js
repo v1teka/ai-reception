@@ -20,6 +20,9 @@ function inspectDemo(p, uid, vid) {
     return { error: conflict };
   }
   const bookings = app.state.bookings.filter((b) => b.client?.key === c.id);
+  if (c.ycAttempt || bookings.some(b => b.yc && b.status === "active" && isUpcoming(app.shop, b, p.now()))) {
+    return { error: "Сначала проверьте реальные записи в YCLIENTS. Сброс демо не отменяет их." };
+  }
   if (bookings.some((b) => b.client.tgId != null && String(b.client.tgId) !== String(uid))) return { error: conflict };
 
   // Фоновые задачи включают отправку приветствия, напоминаний и «уточню».

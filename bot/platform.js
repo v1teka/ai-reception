@@ -112,7 +112,7 @@ class Platform {
     this.now = now;
     this.sleep = sleep;
     this.fetchImpl = fetchImpl;
-    this.yclients = new YclientsApi({ token: cfg.yclientsToken, timeoutMs: cfg.yclientsTimeoutMs, fetchImpl });
+    this.yclients = new YclientsApi({ token: cfg.yclientsToken, appToken: cfg.yclientsAppToken, timeoutMs: cfg.yclientsTimeoutMs, fetchImpl });
     this.makeApi = makeApi || ((token) => new TelegramApi(token, { base: cfg.telegramApiBase, log }));
     this.dataDir = cfg.dataDir || path.dirname(cfg.dataFile);
     this.store = new Store(path.join(this.dataDir, "platform.json"), { log, defaults: defaultPlatformState, normalize: normalizePlatform });

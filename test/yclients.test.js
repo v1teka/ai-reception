@@ -12,6 +12,7 @@ const OWNER = 101;
 const ADMIN = 202;
 const CLIENT = 303;
 const token = "partner-test-only";
+const appToken = "application-test-only";
 const ok = (data, status = 200) => Response.json({ success: true, data }, { status });
 const failure = (status, code, message) => Response.json({ success: false, meta: { errors: { code, message } } },
   { status, headers: { "x-request-id": "request-test", "retry-after": "5" } });
@@ -29,11 +30,11 @@ test.after(() => tg.close());
 const texts = id => tg.sentTo(id).map(m => m.params.text).join("\n");
 const lastScreen = id => tg.calls.filter(c => ["editMessageText", "sendMessage"].includes(c.method) && c.params.chat_id === id).at(-1)?.params;
 
-async function setup(t, { dir = tmpDir(), linked = true, live = false, panel = false } = {}) {
+async function setup(t, { dir = tmpDir(), linked = true, live = false, panel = false, application = false } = {}) {
   tg.reset();
   const cfg = {
     ...loadConfig({ OWNER_IDS: String(OWNER), ADMIN_IDS: String(ADMIN), DATA_DIR: dir,
-      VENUES_DIR: "off", YCLIENTS_PARTNER_TOKEN: token, DEBOUNCE_MS: "1" }),
+      VENUES_DIR: "off", YCLIENTS_PARTNER_TOKEN: token, YCLIENTS_APP_TOKEN: application ? appToken : "", DEBOUNCE_MS: "1" }),
     telegramToken: "main", adminBotToken: panel ? "admin-panel" : "", telegramApiBase: tg.url,
     typing: { baseMs: 0, perCharMs: 0, minMs: 0, maxMs: 0, pauseMs: 0 },
   };
@@ -45,7 +46,7 @@ async function setup(t, { dir = tmpDir(), linked = true, live = false, panel = f
     },
   };
   const fetchImpl = async (url, opts) => {
-    assert.equal(opts.headers.Authorization, "Bearer " + token);
+    assert.equal(opts.headers.Authorization, "Bearer " + (url.includes("/v1/record/") ? appToken : token));
     assert.equal(opts.redirect, "error");
     assert.ok(url.startsWith("https://partner-api.yclients.ru/api/v1/"));
     const path = url.split("/api/v1/")[1];
@@ -343,7 +344,7 @@ test("после отключения филиала старое подтвер
   assert.ok(!c.conv().ycProposal.contact);
   await c.say("Да");
   assert.equal(c.messages.length, 1);
-  assert.match(lastScreen(CLIENT).text, /Запись не создана/);
+  assert.match(lastScreen(CLIENT).text, /Никаких действий не выполнено/);
   assert.equal(c.app.state.bookings.length, 0);
 });
 
@@ -412,4 +413,190 @@ test("филиал на второй странице /venues работает �
   assert.deepEqual(c.calls.map(x => x.path.split("/")[1].split("?")[0]), ["777", "777", "777", "777"]);
   assert.equal(c.calls.at(-1).path, "book_check/777");
   assert.match(texts(CLIENT), /запись не создана/);
+});
+
+const newDate = "2026-12-22";
+const newTime = "11:00";
+const newDatetime = newDate + "T11:00:00+05:00";
+const move = { booking_id: "B1", date: newDate, time: newTime };
+const cancel = { booking_id: "B1" };
+const journal = {
+  id: 12345, company_id: 555, staff_id: 27, client: { phone: "79000001234" },
+  datetime: dateTime, services: [{ id: 15 }], clients_count: 1, deleted: false, attendance: 0,
+};
+
+async function existing(t, opts = {}) {
+  const c = await setup(t, { live: true, ...opts });
+  c.llm.push(toolUse("create_booking", booking));
+  await c.say(contactText);
+  await c.say("Да");
+  c.calls.length = 0;
+  c.b = c.app.state.bookings[0];
+  c.respond = (path, body, { method }) => {
+    if (path.includes("/" + newDate + "?")) return ok([{ datetime: newDatetime, time: newTime, seance_length: 2700 }]);
+    if (method === "PUT") return ok({ id: 12345, date: Date.parse(newDatetime) / 1000, deleted: false });
+    if (path === "record/555/12345") return method === "GET" ? ok(journal) : new Response(null, { status: 204 });
+  };
+  return c;
+}
+
+test("перенос по ключу партнёра меняет только время и сохраняет номер записи, после «Да»", async t => {
+  const c = await existing(t);
+  c.llm.push(toolUse("list_client_bookings", {}), toolUse("reschedule_booking", move));
+  await c.say("Перенесите на 22 декабря в 11");
+  assert.match(lastScreen(CLIENT).text, /09:15.*Перенести.*11:00.*«Да»/);
+  assert.equal(c.b.date, date);
+  assert.ok(c.calls.every(x => x.method === "GET"));
+  assert.match(JSON.stringify(c.messages.at(-1)), /staff_id/);
+  await c.say("Да");
+  assert.deepEqual(c.calls.filter(x => x.method !== "GET"), [
+    { method: "PUT", path: "book_record/555/12345", body: { datetime: newDatetime } },
+  ]);
+  assert.equal(c.calls.filter(x => x.path.startsWith("book_times/555/27/")).length, 2);
+  assert.equal(c.app.state.bookings.length, 1);
+  assert.equal(c.b.id, "B1");
+  assert.equal(c.b.yc.recordId, "12345");
+  assert.equal(c.b.date, newDate);
+  assert.equal(c.b.start, 660);
+  assert.equal(c.b.datetime, newDatetime);
+  assert.match(lastScreen(CLIENT).text, /Запись перенесена/);
+  assert.match(texts(ADMIN), /Клиент перенёс запись.*12345/);
+  await c.say("Да");
+  assert.equal(c.calls.filter(x => x.method !== "GET").length, 1);
+});
+
+test("при отказе, занятом времени или смене режима старая запись сохраняется", async t => {
+  const c = await existing(t);
+  for (const reason of ["no", "occupied", "mode"]) {
+    c.llm.push(toolUse("reschedule_booking", move));
+    await c.say("Перенесите на 11");
+    assert.equal(c.conv().ycProposal.action, "move");
+    const mock = c.respond;
+    if (reason === "mode") await c.p.setYclients("v1", "test");
+    if (reason === "occupied") c.respond = path => path.startsWith("book_times") && ok([]);
+    await c.say(reason === "no" ? "Нет" : "Да");
+    c.respond = mock;
+    assert.equal(c.b.date, date);
+    assert.equal(c.b.status, "active");
+    assert.ok(!c.conv().ycProposal);
+  }
+  assert.ok(c.calls.every(x => x.method === "GET"));
+  assert.doesNotMatch(texts(CLIENT), /Запись перенесена/);
+});
+
+test("отмена только после подтверждения и сверки в журнале приложения, номер записи берётся из состояния", async t => {
+  const c = await existing(t, { application: true });
+  for (const answer of ["Нет", "Да"]) {
+    c.llm.push(toolUse("cancel_booking", { ...cancel, record_id: "9999" }));
+    await c.say("Отмена");
+    assert.match(lastScreen(CLIENT).text, /Отменить запись.*09:15.*«Да»/);
+    assert.equal(c.calls.length, 0);
+    assert.equal(c.b.status, "active");
+    await c.say(answer);
+  }
+  assert.deepEqual(c.calls.map(x => [x.method, x.path]), [["GET", "record/555/12345"], ["DELETE", "record/555/12345"]]);
+  assert.equal(c.b.status, "cancelled");
+  assert.equal(c.b.cancelledBy, "client");
+  assert.match(lastScreen(CLIENT).text, /Запись отменена/);
+  assert.match(texts(ADMIN), /Клиент отменил запись.*12345/);
+  assert.doesNotMatch(JSON.stringify([tg.calls, c.messages, c.app.state]), /application-test-only/);
+  await c.say("Да");
+  assert.equal(c.calls.length, 2);
+});
+
+test("нельзя менять запись из чужого диалога, другого филиала, в тестовом режиме или после начала", async t => {
+  for (const reason of ["foreign", "branch", "test", "past"]) {
+    const c = await existing(t, { application: true });
+    if (reason === "branch") await c.p.setYclients("v1", "777").then(() => c.p.setYclients("v1", "live"));
+    if (reason === "test") await c.p.setYclients("v1", "test");
+    if (reason === "past") c.now = Date.parse(dateTime) + 60000;
+    c.calls.length = 0;
+    for (const tool of ["reschedule_booking", "cancel_booking"]) {
+      c.llm.push(toolUse(tool, move));
+      await c.say("Изменить запись", reason === "foreign" ? 404 : CLIENT);
+    }
+    assert.equal(c.calls.length, 0);
+    assert.equal(c.b.status, "active");
+    assert.equal(c.b.date, date);
+    assert.ok(!c.conv().ycProposal);
+  }
+});
+
+test("изменённый вручную, оплаченный или чужой визит нельзя удалить", async t => {
+  for (const different of [{ datetime: newDatetime }, { client: { phone: "79001234567" } }, { prepaid: true }, { staff_id: 29 }, { deleted: true }]) {
+    const c = await existing(t, { application: true });
+    c.respond = () => ok({ ...journal, ...different });
+    c.llm.push(toolUse("cancel_booking", cancel));
+    await c.say("Отмените запись");
+    await c.say("Да");
+    assert.deepEqual(c.calls.map(x => x.method), ["GET"]);
+    assert.equal(c.conv().status, "waiting");
+    assert.equal(c.b.status, "active");
+  }
+});
+
+test("таймаут после DELETE и неожиданный ответ PUT не вызывают повтора даже после рестарта", async t => {
+  for (const method of ["DELETE", "PUT"]) {
+    const c = await existing(t, { application: true });
+    const base = c.respond;
+    c.respond = (path, body, opts) => {
+      if (opts.method !== method) return base(path, body, opts);
+      if (method === "DELETE") throw new DOMException("timeout", "TimeoutError");
+      return ok({ id: 12345, datetime: dateTime });
+    };
+    c.llm.push(method === "DELETE" ? toolUse("cancel_booking", cancel) : toolUse("reschedule_booking", move));
+    await c.say("Измените запись");
+    await c.say("Да");
+    assert.ok(c.conv().ycAttempt);
+    assert.equal(c.b.status, "active");
+    assert.equal(c.b.date, date);
+    assert.equal(c.conv().status, "waiting");
+    assert.match(texts(OWNER), method === "DELETE" ? /DELETE.*TIMEOUT/ : /PUT.*INVALID_RESPONSE/);
+    assert.match(texts(ADMIN), /Проверьте журнал/);
+    assert.equal(c.calls.filter(x => x.method === method).length, 1);
+    c.p.flush();
+    const restarted = await setup(t, { dir: c.dir, linked: false, application: true });
+    assert.ok(restarted.conv().ycAttempt);
+    restarted.llm.push(toolUse("cancel_booking", cancel));
+    await restarted.say("Да");
+    assert.equal(restarted.calls.length, 0);
+  }
+});
+
+test("перенос нельзя подменить набором команд отмены и создания", async t => {
+  const c = await existing(t, { application: true });
+  const commands = toolUse("cancel_booking", cancel);
+  commands.content.push(...toolUse("create_booking", booking).content);
+  c.llm.push(commands);
+  await c.say("Перенесите запись на завтра");
+  assert.equal(c.conv().status, "waiting");
+  assert.ok(!c.conv().ycProposal);
+  assert.equal(c.calls.length, 0);
+  assert.equal(c.b.status, "active");
+});
+
+test("нет прав приложения на удаление — исходная запись остаётся, ключ приложения скрыт", async t => {
+  const c = await existing(t, { application: true });
+  const base = c.respond;
+  c.respond = (path, body, opts) => opts.method === "DELETE" ? failure(403, 90, "Нет доступа " + appToken) : base(path, body, opts);
+  c.llm.push(toolUse("cancel_booking", cancel));
+  await c.say("Отмените запись");
+  await c.say("Да");
+  assert.equal(c.b.status, "active");
+  assert.equal(c.conv().status, "waiting");
+  assert.ok(!c.conv().ycAttempt);
+  assert.match(texts(OWNER), /DELETE.*403.*90/);
+  assert.doesNotMatch(JSON.stringify(tg.calls), /application-test-only|partner-test-only/);
+});
+
+test("демо в рабочем режиме предупреждает о настоящей записи, сброс не удаляет её из истории", async t => {
+  const c = await setup(t, { live: true, panel: true });
+  await c.press("P:demo:share:v1", OWNER, "console");
+  assert.match(texts(OWNER), /настоящую запись в YCLIENTS/);
+  c.llm.push(toolUse("create_booking", booking));
+  await c.say(contactText, OWNER);
+  await c.say("Да", OWNER);
+  await c.press("P:demo:reset:v1", OWNER, "console");
+  assert.match(tg.calls.filter(x => x.method === "answerCallbackQuery").at(-1).params.text, /реальные записи/);
+  assert.equal(c.app.state.bookings[0].status, "active");
 });

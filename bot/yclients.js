@@ -5,6 +5,15 @@ const { sleep, oneLine, truncate } = require("./util");
 const BASE = "https://partner-api.yclients.ru/api/v1/";
 const validId = (v) => (typeof v === "string" || typeof v === "number") && /^[1-9]\d*$/.test(String(v)) && Number.isSafeInteger(Number(v));
 const validToken = (v) => typeof v === "string" && /^[a-zA-Z0-9._~+\/-]+=*$/.test(v);
+const paths = {
+  GET: /^(?:book_services\/\d+(?:\?staff_id=\d+)?|book_staff\/\d+(?:\?service_ids\[\]=\d+)?|book_times\/\d+\/\d+\/\d{4}-\d\d-\d\d\?service_ids\[\]=\d+|record\/\d+\/\d+)$/,
+  POST: /^book_(?:check|record)\/\d+$/,
+  PUT: /^book_record\/\d+\/\d+$/,
+  DELETE: /^record\/\d+\/\d+$/,
+};
+
+// В ответах встречаются Unix-секунды и ISO 8601 со смещением филиала.
+const timestamp = v => typeof v === "number" ? v * 1000 : Date.parse(v);
 
 class YclientsError extends Error {
   constructor(message, details = {}) {
@@ -52,29 +61,35 @@ function redact(value, secrets) {
 }
 
 class YclientsApi {
-  constructor({ token, fetchImpl = fetch, timeoutMs = 8000, intervalMs = 310 }) {
+  constructor({ token, appToken, fetchImpl = fetch, timeoutMs = 8000, intervalMs = 310 }) {
     this.token = token;
+    this.appToken = appToken;
     this.fetchImpl = fetchImpl;
     this.timeoutMs = timeoutMs;
     this.intervalMs = intervalMs;
     this.nextAt = 0;
   }
 
-  async request(path, { body, deadline, beforeSend, valid = () => true } = {}) {
-    const method = body ? "POST" : "GET";
+  get canCancel() {
+    return validToken(this.appToken);
+  }
+
+  async request(path, { body, method = body ? "POST" : "GET", deadline, beforeSend, valid = () => true } = {}) {
     const start = Date.now();
-    const secrets = [this.token, body?.phone, body?.fullname, body?.email, body?.comment];
+    const application = path.startsWith("record/");
+    const token = application ? this.appToken : this.token;
+    const secrets = [this.token, this.appToken, body?.phone, body?.fullname, body?.email, body?.comment];
     const clean = (s) => redact(s, secrets);
     const appointment = body?.appointments?.[0];
     const info = {
       method, path,
-      context: appointment ? `Услуга ${appointment.services[0]}, мастер ${appointment.staff_id}, ${appointment.datetime}` : "",
+      context: appointment ? `Услуга ${appointment.services[0]}, мастер ${appointment.staff_id}, ${appointment.datetime}` : body?.datetime ? "Новое время " + body.datetime : "",
     };
     const fail = (message, code) => new YclientsError(clean(message), { ...info, code, elapsed: Date.now() - start });
-    if (!validToken(this.token)) throw fail("Не настроен YCLIENTS_PARTNER_TOKEN", "NO_TOKEN");
-    if (!/^book_(services|staff|times|check|record)\/[0-9]+(?:\/[0-9]+\/[0-9-]+)?(?:\?(?:staff_id|service_ids\[\])=\d+)?$/.test(path)) {
+    if (!Object.hasOwn(paths, method) || !paths[method].test(path)) {
       throw fail("Некорректные параметры запроса", "PARAMS");
     }
+    if (!validToken(token)) throw fail(application ? "Не настроен YCLIENTS_APP_TOKEN" : "Не настроен YCLIENTS_PARTNER_TOKEN", "NO_TOKEN");
 
     // Лимиты на IP действуют сразу на все заведения. В очередь длиннее бюджета хода не встаём.
     const until = Math.min(deadline ?? Infinity, start + this.timeoutMs);
@@ -91,7 +106,7 @@ class YclientsApi {
     try {
       const r = await this.fetchImpl(BASE + path, {
         method, headers: {
-          Authorization: "Bearer " + this.token,
+          Authorization: "Bearer " + token,
           Accept: "application/vnd.yclients.v2+json", "Content-Type": "application/json",
         },
         redirect: "error", signal, body: JSON.stringify(body),
@@ -106,12 +121,13 @@ class YclientsApi {
       throw fail(timeout ? "Превышено время ожидания YCLIENTS" : cause.message || "Нет связи с YCLIENTS",
         timeout ? "TIMEOUT" : clean(cause.code || "NETWORK"));
     }
-    const expected = body ? 201 : 200;
+    const expected = method === "POST" ? 201 : method === "DELETE" ? 204 : 200;
+    if (method === "DELETE" && info.status === 204 && !raw.trim()) return;
     if (path.startsWith("book_check/") && info.status === 201 && !raw.trim()) return;
     let json;
     try { json = JSON.parse(raw); }
     catch { throw fail("YCLIENTS вернул пустой ответ или не JSON", "INVALID_RESPONSE"); }
-    if (info.status !== expected || json?.success !== true) {
+    if (method === "DELETE" || info.status !== expected || json?.success !== true) {
       const { message, code } = apiProblem(json);
       const reason = { 401: "Ключ отклонён", 403: "Нет доступа", 404: "Филиал или метод не найден", 429: "Превышен лимит запросов" };
       throw fail(message || reason[info.status] || "YCLIENTS отклонил запрос", code || "API_ERROR");
@@ -154,6 +170,25 @@ class YclientsApi {
     });
     return String(data[0].record_id);
   }
+
+  reschedule(company, id, datetime, deadline, beforeSend) {
+    // PUT меняет время существующей записи, сохраняя услугу и сотрудника.
+    return this.request("book_record/" + company + "/" + id, {
+      method: "PUT", body: { datetime }, deadline, beforeSend,
+      valid: d => String(d?.id) === String(id) && ![true, 1, "1"].includes(d.deleted)
+        && timestamp(d.datetime ?? d.date) === timestamp(datetime),
+    });
+  }
+
+  getRecord(company, id, deadline) {
+    return this.request("record/" + company + "/" + id, {
+      deadline, valid: d => String(d?.id) === String(id) && String(d.company_id) === String(company),
+    });
+  }
+
+  cancel(company, id, deadline, beforeSend) {
+    return this.request("record/" + company + "/" + id, { method: "DELETE", deadline, beforeSend });
+  }
 }
 
-module.exports = { YclientsApi, YclientsError, validId, validToken };
+module.exports = { YclientsApi, YclientsError, validId, validToken, timestamp };

@@ -35,6 +35,7 @@ function loadConfig(env = process.env) {
     ownerIds: ids(env.OWNER_IDS),
     adminIds: ids(env.ADMIN_IDS),
     yclientsToken: (env.YCLIENTS_PARTNER_TOKEN || "").trim(),
+    yclientsAppToken: (env.YCLIENTS_APP_TOKEN || "").trim(),
     yclientsTimeoutMs: num(env.YCLIENTS_TIMEOUT_MS, 8000),
 
     apiType, apiKey, endpoint,
