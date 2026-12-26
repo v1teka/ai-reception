@@ -4,6 +4,7 @@ const { generateReply, unansweredTail, replyIndex } = require("./assistant");
 const { YclientsApi, YclientsError } = require("./yclients");
 const { YclientsBooking, handoff: ycHandoff, reply: ycReply } = require("./yclients-booking");
 const { editContact } = require("./booking-contact");
+const { localOffer, rememberOffer } = require("./slot-offer");
 const { typingDuration, splitReply } = require("./typing");
 const { upcomingBookings, bookingLabel, minutesUntilStart } = require("./schedule");
 const { nowParts, fmtTime } = require("./time");
@@ -681,6 +682,8 @@ class App {
     if (!yc && !options.persona && !options.recheck && !options.draft && pending.length === 1 && !pending[0].reaction) {
       const updated = editContact(this.state, conv, pending[0], this.now());
       if (updated) return updated;
+      const offer = localOffer({ state: this.state, shop: this.shop, conv, now: this.now() });
+      if (offer) return offer;
     }
     // Чистый запрос на запись при входе: ещё нет выбранной услуги, которую
     // можно было бы потерять. Предупреждаем только если приветствия не было.
@@ -897,6 +900,10 @@ class App {
           const question = [...new Set([...pending, ...asked, ...this.pendingClientMessages(conv)])].map((m) => this.panelText(m)).join("\n");
           if (this.botLeads(conv)) await sendFailed(conv, question);
           return;
+        }
+        if (result.offer && !out.unsent && !out.stopped && conv.msgCount === seen + 1) {
+          rememberOffer(conv, this.shop, result.offer);
+          this.save();
         }
         if (result.proposal && !out.unsent && !out.stopped && conv.msgCount === seen + 1) {
           conv.ycProposal = this.state.yclients?.revision === result.proposal.revision
