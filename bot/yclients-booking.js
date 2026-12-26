@@ -333,7 +333,8 @@ class YclientsBooking {
     conv.knownName = contact.fullname;
     conv.phone = contact.phone;
     const address = app.shop.demo ? "" : [app.shop.city, app.shop.address].filter(Boolean).join(", ");
-    return reply(`Вы записаны. ${booking.serviceName}, ${bookingLabel(booking, this.today)}, мастер ${booking.staffName}.${address ? " " + address : ""}`,
+    const confirmation = conv.kind === "direct" ? "Записали вас." : "Вы записаны.";
+    return reply(`${confirmation} ${booking.serviceName}, ${bookingLabel(booking, this.today)}, мастер ${booking.staffName}.${address ? " " + address : ""}`,
       { effects: [{ type: "booked", booking }] });
   }
 }

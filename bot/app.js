@@ -81,6 +81,7 @@ class App {
     this.timers = new Map(); // id разговора -> таймер «дождаться, пока клиент допишет»
     this.busy = new Set(); // разговоры, по которым сейчас думает ИИ
     this.rerun = new Set(); // разговоры, где клиент написал, пока проход заканчивался: после него — ещё проход
+    this.greetings = new Map(); // отправка ответа на /start по каждому разговору
     this.holding = new Set(); // разговоры, где бот сейчас «печатает» «уточню и скоро отвечу»
     this.holdTasks = new Map(); // id разговора -> отправка «уточню»: следующий ответ бота ждёт, пока она закончится
     this.setupBuffers = new Map(); // id мастера -> накопленный ввод для настройки
@@ -501,7 +502,7 @@ class App {
       delete conv.ycProposal;
       this.pushMessage(conv, { role: "client", text: "/start", mid: msg.message_id, service: true });
       this.save();
-      if (this.botLeads(conv)) this.run(() => this.deliver(conv, this.greeting(), "bot"));
+      if (this.botLeads(conv)) this.queueGreeting(conv, msg.venueChanged);
       return;
     }
 
@@ -553,16 +554,48 @@ class App {
     return `${emoji} на ${whose}${quote ? ` «${quote}»` : ""}`;
   }
 
+  // Только доставленное приветствие считается показанным. При смене режима,
+  // филиала или точки по ссылке надо снова сказать, куда попал клиент.
+  welcomeContext(conv) {
+    const { shop, state: { yclients } } = this;
+    const day = nowParts(shop.timezone, this.now()).date;
+    const mode = yclients?.mode || (shop.demo ? "demo" : "local");
+    const company = yclients?.companyId;
+    const last = conv.welcome;
+    const same = last?.day === day && last.mode === mode && last.company === company && last.name === shop.name;
+    return { same, current: { day, mode, company, name: shop.name } };
+  }
+
+  // Два нажатия до отправки приветствия — один ответ, при сбое повторяем.
+  // В истории отвечаем именно на /start, чтобы не потерять одновременный вопрос.
+  queueGreeting(conv, venueChanged) {
+    const after = conv.msgCount;
+    const previous = this.greetings.get(conv.id);
+    const task = this.run(async () => {
+      if (previous) await previous;
+      const { same, current } = this.welcomeContext(conv);
+      if (previous && same && !venueChanged) return;
+      const text = same && !venueChanged ? "Чем можем помочь?" : this.greeting();
+      const result = await this.deliver(conv, text, "bot", { after });
+      if (!result.failed && !result.stopped) {
+        conv.welcome = current;
+        this.save();
+      }
+    });
+    this.greetings.set(conv.id, task);
+    task.finally(() => {
+      if (this.greetings.get(conv.id) === task) this.greetings.delete(conv.id);
+    });
+  }
+
   greeting() {
-    const s = this.shop;
-    if (this.state.yclients) {
-      const test = this.state.yclients.mode !== "live";
-      return `Здравствуйте! Это ${!s.demo && s.name || "онлайн-администратор"}. Подскажу по услугам и свободному времени.${test ? " Сейчас работает тестовая проверка без бронирования." : ""}`;
-    }
-    if (s.greeting) return s.greeting;
-    return `Здравствуйте! Это ${s.name || "наш барбершоп"} 💈 Подскажу по услугам и запишу на удобное время.${
-      s.demo ? "\n\nЭто демо-версия: данные точки тестовые." : ""
-    }`;
+    const { shop, state: { yclients } } = this;
+    if (!yclients && shop.greeting) return shop.greeting;
+    const name = yclients && shop.demo ? "" : shop.name;
+    const test = yclients && yclients.mode !== "live";
+    const note = test ? " Сейчас можно только проверить время без бронирования."
+      : !yclients && shop.demo ? " Это демо-версия, данные точки тестовые." : "";
+    return `Здравствуйте!${name ? " Это " + name + "." : ""}${note} Чем можем помочь?`;
   }
 
   schedule(id, delay = this.cfg.debounceMs) {
@@ -639,6 +672,17 @@ class App {
       const updated = editContact(this.state, conv, pending[0], this.now());
       if (updated) return updated;
     }
+    // Чистый запрос на запись при входе: ещё нет выбранной услуги, которую
+    // можно было бы потерять. Предупреждаем только если приветствия не было.
+    if (yc?.link.mode === "test" && conv.kind === "direct" && conv.status === "bot" && !proposal &&
+        !options.draft && !options.recheck && pending.length === 1 &&
+        /^(?:хочу|можно) записаться[?!.]?$/iu.test(pending[0].text.trim())) {
+      const question = "Какая услуга вас интересует?";
+      if (conv.messages.length === 1) return ycReply("Сейчас можно только проверить время без бронирования. " + question);
+      const afterStart = conv.messages.at(-2)?.service ||
+        (conv.messages.at(-3)?.service && conv.messages.at(-2)?.role === "bot");
+      if (afterStart && this.welcomeContext(conv).same) return ycReply(question);
+    }
     const result = await generateReply({ ...options, yc, conv, llm: this.llm, cfg: this.cfg, state: this.state,
       shop: this.shop, now: this.now(), log: this.log });
     if (result.kind === "yclients_error") return this.yclientsFailure(result.error, yc.link, conv);
@@ -654,6 +698,7 @@ class App {
     try {
       // Бот ещё «печатает» «уточню» по прежнему вопросу — ответ на новое уйдёт после него, а не вперемешку
       await this.holdTasks.get(id);
+      await this.greetings.get(id);
       // Ответ, который бот не отправил, потому что клиент дописал. ИИ увидит его в следующем круге
       // и решит, как поступил бы человек: отправить и дописать про новое или ответить заново.
       // С него же начинается проход, если мастер вернул боту диалог с тем, что не ушло из-за сбоя (conv.unsent).
@@ -1437,9 +1482,11 @@ class App {
       const conv = this.conv(b.client?.key);
       if (!conv) continue;
       const today = nowParts(shop.timezone, this.now()).date;
-      const text = `Напоминаю: ${bookingLabel(b, today).replace(/–\d\d:\d\d$/, "")} у вас ${b.serviceName.toLowerCase()} у мастера ${b.staffName}. Ждём вас${
-        shop.address ? ` по адресу ${[shop.city, shop.address].filter(Boolean).join(", ")}` : ""
-      } 💈`;
+      const when = bookingLabel(b, today).replace(/–\d\d:\d\d$/, "");
+      const address = shop.address ? [shop.city, shop.address].filter(Boolean).join(", ") : "";
+      const text = `Напоминаем о записи. ${b.serviceName}, ${when}. Ваш мастер — ${b.staffName}.${
+        shop.demo ? " Это демо-запись, приходить не нужно." : address ? " Ждём вас по адресу " + address + "." : ""
+      }`;
       // Напоминание уходит, даже если диалог сейчас ведёт или ждёт мастер
       await this.deliver(conv, text, "bot", { notice: true }).catch((e) => this.log.warn("Напоминание:", e.message));
     }

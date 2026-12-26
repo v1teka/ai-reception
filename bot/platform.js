@@ -960,9 +960,10 @@ class Platform {
     // /start там, где человек сейчас, или в основном заведении. Без ответа не остаётся никто.
     if (!rec) return this.routeMessage({ ...u, message: { ...msg, text: "/start" } }, source);
     if (this.movedTo(rec)) return this.sayMoved(uid, rec, api);
+    const venueChanged = this.userVenue(uid) !== rec.id;
     this.enter(uid, rec.id, { panel: source === "console" });
     // Заведение видит обычный /start: клиенту — приветствие точки, мастеру — его панель
-    return this.apps.get(rec.id).handleUpdate({ ...u, message: { ...msg, text: "/start" } }, source);
+    return this.apps.get(rec.id).handleUpdate({ ...u, message: { ...msg, text: "/start", venueChanged } }, source);
   }
 
   async routeReaction(u, source) {
