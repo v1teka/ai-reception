@@ -50,6 +50,16 @@ const sameReaction = (a, b) => a.type === b.type && a.emoji === b.emoji && a.cus
 // Черновик без начатого ответа в начале: начатое клиент получает отдельным сообщением, второй раз не повторяем
 const withoutStart = (text, start) => (start && text.startsWith(start) ? text.slice(start.length).trim() : text);
 
+// Простое «жду» в ответ на доставленное обещание уточнить. Уточнения, вопросы,
+// согласие на запись и ответ на другой вопрос бота проходят обычную обработку.
+function waitingThanks(conv, pending) {
+  if (conv.status !== "waiting" || !conv.handoff || conv.ycProposal || !pending.length) return false;
+  const last = conv.messages.findLast((m) => m.role !== "client");
+  if (!last?.hold || last.seq <= conv.handoff.upTo || last.text.includes("?") || last.at < conv.session?.startedAt) return false;
+  const closing = /^(?:(?:хорошо|ок(?:ей)?|спасибо|понятно)(?:[,.!]?\s+(?:жду|ожидаю))?|жду|ожидаю)[.!…]*$/iu;
+  return pending.every((m) => m.seq > last.seq && !m.reaction && !m.media && !m.needsHuman && closing.test(m.text.trim()));
+}
+
 // Команды в меню Telegram у мастера
 const ADMIN_COMMANDS = [
   { command: "panel", description: "Панель мастера" },
@@ -357,7 +367,7 @@ class App {
 
   // Сообщения клиента, на которые бот сейчас должен ответить. «Уточню и скоро отвечу» и напоминания
   // ответом не считаются. Пока вопрос ждёт мастера, сам этот вопрос (сообщения до handoff.upTo) — за мастером.
-  // Реакцию, на которую ИИ решил не отвечать (quiet), второй раз не разбираем.
+  // Реакции и короткие подтверждения ожидания с признаком quiet второй раз не разбираем.
   pendingClientMessages(conv) {
     const upTo = conv.status === "waiting" ? conv.handoff?.upTo : null;
     return unansweredTail(conv.messages, conv.session?.startedAt).filter(
@@ -761,6 +771,11 @@ class App {
           return;
         }
         const pending = this.pendingClientMessages(conv);
+        if (!draft && !recheck && waitingThanks(conv, pending)) {
+          for (const m of pending) m.quiet = true;
+          this.save();
+          return;
+        }
         // Перечитать после возврата: о чём клиент писал с тех пор, как звали мастера (или мастер взял диалог).
         // Реакция в конце (👍 на ответ мастера) перечитывать не мешает: она бывает и просто «спасибо».
         const onlyReactions = pending.length > 0 && pending.every((m) => m.reaction);
@@ -1033,7 +1048,9 @@ class App {
     // про прежний вопрос клиенту что-то обещали (при сбое ИИ бот молчал).
     const told = prev && conv.messages.some((m) => m.hold && (m.seq ?? 0) > (prev.from ?? -1));
     const more = told && hold === HOLD_TEXT;
-    const holdText = this.mayHold(conv, more ? HOLD_MORE : hold, own || more) ? (more ? HOLD_MORE : hold) : "";
+    const standard = conv.kind === "direct" && hold === HOLD_TEXT;
+    const promise = standard ? (more ? "Это тоже уточним" : "Уточним и напишем вам") : (more ? HOLD_MORE : hold);
+    const holdText = this.mayHold(conv, promise, own || more) ? promise : "";
     if (holdText) this.holding.add(conv.id); // сразу: пока это «уточню» не ушло, второе не начинаем
     conv.status = "waiting";
     // Черновик прежней карточки отвечал только на её вопрос: если нового черновика нет, после отправки
