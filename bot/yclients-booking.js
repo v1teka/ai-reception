@@ -338,4 +338,4 @@ class YclientsBooking {
   }
 }
 
-module.exports = { YclientsBooking, handoff, reply };
+module.exports = { YclientsBooking, handoff, reply, phoneOf };

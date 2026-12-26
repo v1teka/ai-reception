@@ -3,6 +3,7 @@
 const { generateReply, unansweredTail, replyIndex } = require("./assistant");
 const { YclientsApi, YclientsError } = require("./yclients");
 const { YclientsBooking, handoff: ycHandoff, reply: ycReply } = require("./yclients-booking");
+const { editContact } = require("./booking-contact");
 const { typingDuration, splitReply } = require("./typing");
 const { upcomingBookings, bookingLabel, minutesUntilStart } = require("./schedule");
 const { nowParts, fmtTime } = require("./time");
@@ -634,6 +635,10 @@ class App {
         }
       }
     }
+    if (!yc && !options.persona && !options.recheck && !options.draft && pending.length === 1 && !pending[0].reaction) {
+      const updated = editContact(this.state, conv, pending[0], this.now());
+      if (updated) return updated;
+    }
     const result = await generateReply({ ...options, yc, conv, llm: this.llm, cfg: this.cfg, state: this.state,
       shop: this.shop, now: this.now(), log: this.log });
     if (result.kind === "yclients_error") return this.yclientsFailure(result.error, yc.link, conv);
@@ -1047,7 +1052,10 @@ class App {
   async onEffect(conv, ef) {
     const b = ef.booking;
     const today = nowParts(this.shop.timezone, this.now()).date;
-    if (ef.type === "booked") {
+    if (ef.type === "contact") {
+      await this.notifyAdmins(`Телефон для записи ${b.id} обновлён. Время визита сохранили.`,
+        [[{ text: "💬 Переписка", callback_data: `c:open:${conv.id}` }]], conv.id);
+    } else if (ef.type === "booked") {
       conv.session.booked = true;
       await this.notifyAdmins(
         `🆕 <b>Новая запись</b> ${b.id}${b.yc ? " · YCLIENTS №" + esc(b.yc.recordId) : ""}\n${esc(b.serviceName)} · ${esc(b.price)}\n🗓 ${esc(bookingLabel(b, today))} · мастер ${esc(

@@ -1,6 +1,7 @@
 // ИИ-администратор: отвечает клиенту, смотрит свободное время и записывает через инструменты.
 // Итог каждого хода — JSON: ответ + уверенность + нужен ли мастер.
 const { textOf, parseJson, LlmError } = require("./llm");
+const { contactTurn } = require("./booking-contact");
 const { renderForPrompt } = require("./shop");
 const { nowParts, addDays, fmtDate, fmtTime, WEEKDAY_LONG } = require("./time");
 const { oneLine, truncate } = require("./util");
@@ -262,6 +263,7 @@ ${yc ? yclientsRules(yc.mode === "live") : `
 - Если непонятно, какая услуга нужна, уточни одним вопросом.
 - Для записи нужны услуга, дата и время из свободных и имя. Телефон попроси, но если клиент не хочет — записывай без него.
 - Когда всё известно и клиент согласился на конкретное время — вызывай create_booking. «На ближайшее» или «на любое» — ещё не согласие: назови время и дождись «да». Потом подтверди одной короткой фразой, как сказал бы человек: услуга, день и время, мастер, адрес.
+- Никогда не отменяй и не пересоздавай запись ради изменения контактов. Если попросили изменить контакт и запрос дошёл до тебя, передай его администратору.
 - Перенос: cancel_booking старой записи и create_booking новой. Отмена — cancel_booking: клиент просит отменить — отменяй сразу, разрешение мастера на это не нужно, даже если по правилам точки отменять уже поздно (о правиле можно коротко напомнить).`}
 
 Когда звать мастера (handoff = true):
@@ -458,6 +460,11 @@ function runTool(name, input, ctx) {
   const { state, shop, conv, now } = ctx;
   if (state.yclients && name !== "list_client_bookings") {
     throw new Error("Локальная запись отключена для филиала YCLIENTS");
+  }
+  if (["cancel_booking", "create_booking"].includes(name) &&
+      unansweredTail(conv.messages || []).some(m => m.role === "client" && contactTurn(m.text)) &&
+      upcomingBookings(state, shop, { clientKey: conv.id, now }).length) {
+    return { content: JSON.stringify({ error: "Не меняй запись при уточнении телефона. Передай вопрос администратору." }), isError: true };
   }
   switch (name) {
     case "get_free_slots": {
