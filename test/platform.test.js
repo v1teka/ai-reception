@@ -250,7 +250,8 @@ test("владелец присылает карточку с Яндекс.Ка�
   await says(p, 501, "/start nope");
   await says(p, 502, "/start nope");
   await p.idle();
-  assert.match(lastTo(501), /Это Барбершоп Тест/);
+  assert.equal(lastTo(501), "Чем можем помочь?");
+  assert.equal(p.userVenue(501), app.venueId);
   assert.ok(texts(502).some((t) => /Это Демо-барбершоп «Бритва»/.test(t)));
   assert.equal(p.userVenue(502), "v1");
 });
@@ -1781,5 +1782,5 @@ test("сброс заблокирован во время рассылки, по
   p.checkReminders();
   await p.idle();
   assert.equal(tg.sentTo(OWNER).length, count);
-  assert.match(lastTo(503), /Напоминаю/);
+  assert.match(lastTo(503), /Напоминаем/);
 });

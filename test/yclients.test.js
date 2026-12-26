@@ -178,7 +178,7 @@ test("test проверяет актуальный слот без контак�
   const posts = c.calls.filter(x => x.method === "POST");
   assert.deepEqual(posts, [{ path: "book_check/555", method: "POST", body: { appointments: [expected] } }]);
   assert.match(texts(CLIENT), /запись не создана/);
-  assert.doesNotMatch(texts(CLIENT), /Вы записаны/);
+  assert.doesNotMatch(texts(CLIENT), /Вы записаны|Записали вас/);
   assert.doesNotMatch(texts(ADMIN), /Новая запись/);
   assert.equal(c.conv().session.booked, false);
   assert.deepEqual(c.app.state.bookings, []);
@@ -202,7 +202,7 @@ test("live запрашивает подтверждение, заново пр�
   assert.equal(b.staffName, "Максим");
   assert.equal(c.conv().session.booked, true);
   assert.match(texts(ADMIN), /YCLIENTS №12345/);
-  assert.match(texts(CLIENT), /Вы записаны/);
+  assert.match(texts(CLIENT), /Записали вас/);
   assert.doesNotMatch(JSON.stringify(c.app.state), /sensitive-hash/);
   await c.say("Да");
   assert.equal(c.calls.filter(x => x.method === "POST").length, 1);
@@ -263,7 +263,7 @@ test("потерянный ответ book_record и отсутствие record
     assert.equal(c.conv().status, "waiting");
     assert.ok(c.conv().ycAttempt);
     assert.equal(c.app.state.bookings.length, 0);
-    assert.doesNotMatch(texts(CLIENT), /Вы записаны/);
+    assert.doesNotMatch(texts(CLIENT), /Вы записаны|Записали вас/);
     assert.match(texts(OWNER), mode === "timeout" ? /TIMEOUT/ : /INVALID_RESPONSE/);
     assert.match(texts(ADMIN), /Проверьте журнал/);
     await c.say("Да");
@@ -358,7 +358,7 @@ test("перехват мастером во время повторной пр�
   await c.say("Да");
   assert.equal(c.conv().status, "admin");
   assert.equal(c.calls.filter(x => x.method === "POST").length, 0);
-  assert.doesNotMatch(texts(CLIENT), /Вы записаны/);
+  assert.doesNotMatch(texts(CLIENT), /Вы записаны|Записали вас/);
 });
 
 test("потерянный ответ не мешает уточнить адрес и блокирует повторную бронь до проверки мастером", async t => {
@@ -390,7 +390,7 @@ test("СМС-подтверждение передаётся человеку, �
   await c.say("Да");
   assert.equal(c.conv().status, "waiting");
   assert.ok(!c.conv().ycAttempt);
-  assert.doesNotMatch(texts(CLIENT), /SMS|СМС|код|Вы записаны/);
+  assert.doesNotMatch(texts(CLIENT), /SMS|СМС|код|Вы записаны|Записали вас/);
   assert.equal(c.app.state.bookings.length, 0);
 });
 

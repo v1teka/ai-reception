@@ -608,7 +608,7 @@ test("запись через инструменты: свободные сло�
   clock = Date.parse("2026-11-06T05:30:00Z"); // пт 08:30 МСК, запись в 10:00
   await app.checkReminders();
   await app.idle();
-  assert.match(tg.sentTo(508).at(-1).params.text, /Напоминаю/);
+  assert.match(tg.sentTo(508).at(-1).params.text, /Напоминаем/);
 });
 
 test("напоминание уходит, даже если диалог ведёт мастер, и ответом на вопрос клиента не считается", async () => {
@@ -630,13 +630,13 @@ test("напоминание уходит, даже если диалог вед
   clock = Date.parse("2026-11-06T07:30:00Z"); // пт 10:30 МСК, запись в 12:00
   await app.checkReminders();
   await app.idle();
-  assert.match(tg.sentTo(556).at(-1).params.text, /Напоминаю/);
+  assert.match(tg.sentTo(556).at(-1).params.text, /Напоминаем/);
   assert.equal(conv.status, "admin");
   // В списках панели — вопрос клиента, а не напоминание и не «уточню»
   await press(app, "m:list:mine");
   const mine = tg.of("editMessageText").at(-1).params.text;
   assert.match(mine, /«А парковка есть\?»/);
-  assert.doesNotMatch(mine, /Напоминаю|Уточню/);
+  assert.doesNotMatch(mine, /Напоминаем|Уточню/);
 
   // Вернули боту — он отвечает на вопрос, который так и ждал ответа
   an.respond = () => confident("Да, бесплатная во дворе.");
@@ -645,7 +645,7 @@ test("напоминание уходит, даже если диалог вед
   assert.equal(tg.sentTo(556).at(-1).params.text, "Да, бесплатная во дворе.");
   const req = an.requests.at(-1).body;
   assert.equal(req.messages.at(-1).content, "А парковка есть?");
-  assert.match(req.system[1].text, /Клиенту уже ушло: «Уточню и скоро отвечу», «Напоминаю/);
+  assert.match(req.system[1].text, /Клиенту уже ушло: «Уточню и скоро отвечу», «Напоминаем/);
 });
 
 // ---------- перехват мастером ----------
@@ -1491,7 +1491,7 @@ test("«Вернуть боту» после напоминания: отвеч�
   clock = Date.parse("2026-11-06T07:30:00Z");
   await app.checkReminders();
   await app.idle();
-  assert.match(texts(568).at(-1), /Напоминаю/);
+  assert.match(texts(568).at(-1), /Напоминаем/);
 
   await press(app, `c:take:${conv.id}`);
   await press(app, `c:bot:${conv.id}`);
@@ -1517,7 +1517,7 @@ test("ответ встаёт в историю перед тем, что кли
   await clientSays(app, 569, "А мастер Артём?");
   clock = Date.parse("2026-11-05T11:30:00Z"); // 14:30 МСК, запись в 16:00
   await app.checkReminders();
-  await waitFor(() => texts(569).some((t) => /Напоминаю/.test(t)));
+  await waitFor(() => texts(569).some((t) => /Напоминаем/.test(t)));
   await clientSays(app, 569, "И парковка есть?");
   await app.idle();
 
@@ -1537,15 +1537,15 @@ test("ответ встаёт в историю перед тем, что кли
   // ИИ видит то же самое: напоминание стоит там, где клиент его получил, и ответом не считается
   const req = an.requests.at(-1).body;
   assert.deepEqual(
-    req.messages.slice(-4).map((m) => [m.role, m.content.replace(/^Напоминаю.*/s, "Напоминаю…")]),
+    req.messages.slice(-4).map((m) => [m.role, m.content.replace(/^Напоминаем.*/s, "Напоминаем…")]),
     [
       ["assistant", "Готово! Записал вас на сегодня, 16:00."],
       ["user", "А мастер Артём?"],
-      ["assistant", "Напоминаю…"],
+      ["assistant", "Напоминаем…"],
       ["user", "И парковка есть?"],
     ]
   );
-  assert.match(req.system[1].text, /Клиенту уже ушло: «Напоминаю/);
+  assert.match(req.system[1].text, /Клиенту уже ушло: «Напоминаем/);
 });
 
 test("после «Завершить диалог» и перезапуска бот не отвечает на старый вопрос", async () => {
@@ -1650,7 +1650,7 @@ test("Business: напоминание о записи не помечает н�
   clock = Date.parse("2026-11-06T07:30:00Z");
   await app.checkReminders();
   await app.idle();
-  assert.match(texts(607).at(-1), /Напоминаю/);
+  assert.match(texts(607).at(-1), /Напоминаем/);
   assert.equal(tg.of("readBusinessMessage").length, reads);
   assert.deepEqual(conv.unread, [q2]);
 });
@@ -2783,7 +2783,7 @@ test("клиент дописал дважды, а между сообщения
   await waitFor(() => an.requests.length === base + 1);
   await clientSays(app, 611, "А картой можно оплатить?");
   await app.checkReminders();
-  await waitFor(() => texts(611).some((t) => /Напоминаю/.test(t)));
+  await waitFor(() => texts(611).some((t) => /Напоминаем/.test(t)));
   await clientSays(app, 611, "И парковка есть?");
   await app.idle();
 
@@ -2791,12 +2791,12 @@ test("клиент дописал дважды, а между сообщения
   assert.equal(an.requests[base].body.messages.at(-1).content, "Я сегодня точно к вам?");
   const req = an.requests[base + 1].body;
   assert.deepEqual(
-    req.messages.slice(-5).map((m) => [m.role, m.content.replace(/^Напоминаю.*/s, "Напоминаю…")]),
+    req.messages.slice(-5).map((m) => [m.role, m.content.replace(/^Напоминаем.*/s, "Напоминаем…")]),
     [
       ["user", "Я сегодня точно к вам?"],
       ["assistant", `[не отправлено] ${first}`],
       ["user", "А картой можно оплатить?"],
-      ["assistant", "Напоминаю…"],
+      ["assistant", "Напоминаем…"],
       ["user", "И парковка есть?"],
     ]
   );
@@ -3388,7 +3388,7 @@ test("mayHold: напоминание после «уточню» — не по�
     messages: [
       { role: "client", text: "Можно прийти с собакой?", seq: 1, at: 1 },
       { role: "bot", text: DOG_HOLD, hold: true, seq: 2, at: 2 },
-      { role: "bot", text: "Напоминаю: завтра в 12:00 у вас стрижка.", notice: true, seq: 3, at: 3 },
+      { role: "bot", text: "Напоминаем: завтра в 12:00 у вас стрижка.", notice: true, seq: 3, at: 3 },
     ],
   };
   assert.equal(app.mayHold(conv, "Про собаку ещё уточняю.", true), false);
