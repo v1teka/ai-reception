@@ -303,7 +303,7 @@ test("ответ о сделанной записи уходит, даже ес�
   await clientSays(app, 513, "А мастер Артём?");
   await app.idle();
 
-  assert.deepEqual(tg.sentTo(513).map((m) => m.params.text), ["Готово! Записал вас на завтра, 12:00.", "Да, Артём."]);
+  assert.deepEqual(tg.sentTo(513).map((m) => m.params.text), ["Готово! Записали вас на завтра, 12:00.", "Да, Артём."]);
   assert.equal(app.state.bookings.length, 1);
 });
 
@@ -337,12 +337,12 @@ test("низкая уверенность: клиенту «уточню и от
   await app.idle();
 
   // Догадку клиент не видит ни в ответе, ни в «уточню» — только стандартную фразу без фактов
-  assert.deepEqual(tg.sentTo(503).map((m) => m.params.text), ["Уточню и скоро вам отвечу"]);
+  assert.deepEqual(tg.sentTo(503).map((m) => m.params.text), ["Уточним и напишем вам"]);
   const card = tg.sentTo(OWNER).at(-1);
   assert.match(card.params.text, /Нужен ответ мастера/);
   assert.match(card.params.text, /с собакой можно/);
   assert.match(card.params.text, /не уверен/);
-  assert.match(card.params.text, /Клиенту пишу: «Уточню и скоро вам отвечу»/);
+  assert.match(card.params.text, /Клиенту пишу: «Уточним и напишем вам»/);
   const conv = lastConv(app);
   assert.equal(conv.status, "waiting");
   const buttons = card.params.reply_markup.inline_keyboard.flat().map((b) => b.callback_data);
@@ -357,13 +357,13 @@ test("низкая уверенность: клиенту «уточню и от
   await clientSays(app, 503, "Ау?");
   await app.idle();
   assert.equal(an.requests.length, 2);
-  assert.deepEqual(tg.sentTo(503).map((m) => m.params.text), ["Уточню и скоро вам отвечу", "Ещё уточняю, скоро напишу"]);
+  assert.deepEqual(tg.sentTo(503).map((m) => m.params.text), ["Уточним и напишем вам", "Ещё уточняю, скоро напишу"]);
   assert.equal(conv.status, "waiting");
   assert.equal(tg.sentTo(OWNER).length, cardsBefore, "бот ответил сам — мастеру писать не о чем");
   const req = an.requests[1].body;
   assert.deepEqual(req.messages, [
     { role: "user", content: "Можно прийти с собакой?" },
-    { role: "assistant", content: "Уточню и скоро вам отвечу\n[передано мастеру, он ещё не ответил]" },
+    { role: "assistant", content: "Уточним и напишем вам\n[передано мастеру, он ещё не ответил]" },
     { role: "user", content: "Ау?" },
   ]);
   assert.match(req.system[1].text, /Мастеру ты передал вопрос клиента/);
@@ -1476,7 +1476,7 @@ test("слишком длинное «уточню» от ИИ заменяет�
   await clientSays(app, 567, "Вопрос");
   await app.idle();
 
-  assert.deepEqual(texts(567), ["Уточню и скоро вам отвечу"]);
+  assert.deepEqual(texts(567), ["Уточним и напишем вам"]);
 });
 
 test("«Вернуть боту» после напоминания: отвечать не на что — бот молчит и мастера не зовёт", async () => {
@@ -1527,7 +1527,7 @@ test("ответ встаёт в историю перед тем, что кли
     conv.messages.map((m) => (m.notice ? "напоминание" : `${m.role}: ${m.text}`)),
     [
       "client: Запишите на машинку сегодня в 16, Иван",
-      "bot: Готово! Записал вас на сегодня, 16:00.",
+      "bot: Готово! Записали вас на сегодня, 16:00.",
       "client: А мастер Артём?",
       "напоминание",
       "client: И парковка есть?",
@@ -1539,7 +1539,7 @@ test("ответ встаёт в историю перед тем, что кли
   assert.deepEqual(
     req.messages.slice(-4).map((m) => [m.role, m.content.replace(/^Напоминаем.*/s, "Напоминаем…")]),
     [
-      ["assistant", "Готово! Записал вас на сегодня, 16:00."],
+      ["assistant", "Готово! Записали вас на сегодня, 16:00."],
       ["user", "А мастер Артём?"],
       ["assistant", "Напоминаем…"],
       ["user", "И парковка есть?"],
@@ -1669,7 +1669,7 @@ test("клиент дописал, а в новом ответе бот не у�
   await clientSays(app, 571, "А студентам скидка есть?");
   await app.idle();
 
-  assert.deepEqual(texts(571), ["Мужская стрижка — 1 800 ₽.", "Уточню и скоро вам отвечу"]);
+  assert.deepEqual(texts(571), ["Мужская стрижка — 1 800 ₽.", "Уточним и напишем вам"]);
   const conv = lastConv(app);
   assert.equal(conv.status, "waiting");
   assert.deepEqual(conv.messages.map((m) => [m.role, Boolean(m.hold)]), [["client", false], ["bot", false], ["client", false], ["bot", true]]);
@@ -1678,12 +1678,12 @@ test("клиент дописал, а в новом ответе бот не у�
   assert.equal(conv.handoff.question, "А студентам скидка есть?");
   const card = cards().at(-1).params.text;
   assert.match(card, /Черновик бота: «Думаю, студентам скидка 10%\.»/);
-  assert.match(card, /Клиенту пишу: «Уточню и скоро вам отвечу»/);
+  assert.match(card, /Клиенту пишу: «Уточним и напишем вам»/);
 
   // «Отправить черновик» досылает только новое
   await press(app, sendOf(conv));
   await app.idle();
-  assert.deepEqual(texts(571), ["Мужская стрижка — 1 800 ₽.", "Уточню и скоро вам отвечу", "Думаю, студентам скидка 10%."]);
+  assert.deepEqual(texts(571), ["Мужская стрижка — 1 800 ₽.", "Уточним и напишем вам", "Думаю, студентам скидка 10%."]);
 });
 
 test("клиент дописал, а на новое ИИ отказался отвечать — начатый ответ уходит, обещаний нет, мастеру карточка", async () => {
@@ -1759,7 +1759,7 @@ test("«Бот, попробуй ещё» после «уточню»: клие�
   await app.idle();
 
   // Начатый ответ — уже ответ по существу, поэтому обещание про новый вопрос для клиента первое
-  assert.deepEqual(texts(627), ["Про парковку уточню и скоро отвечу.", "Парковка есть, во дворе.", "Уточню и скоро вам отвечу"]);
+  assert.deepEqual(texts(627), ["Про парковку уточню и скоро отвечу.", "Парковка есть, во дворе.", "Уточним и напишем вам"]);
   assert.equal(conv.status, "waiting");
   assert.equal(conv.handoff.question, "А студентам скидка есть?");
   assert.equal(conv.handoff.draft, "Студентам, кажется, скидка 10%.");
@@ -1774,7 +1774,7 @@ test("«Бот, попробуй ещё» после «уточню»: клие�
 
 // ---------- «Отправить черновик» ----------
 
-const HOLD = "Уточню и скоро вам отвечу";
+const HOLD = "Уточним и напишем вам";
 const DRAFT = "Думаю, с собакой можно 🙂";
 // Номер карточки в кнопке «Отправить черновик» (c:send:<диалог>:<карточка>) здесь не важен — его проверяет свой тест
 const buttons = (m) => m.params.reply_markup.inline_keyboard.flat().map((b) => b.callback_data.replace(/^(c:send:[^:]+):.*$/, "$1"));
@@ -1796,7 +1796,7 @@ test("«Отправить черновик», а мастер взял диал
   await clientSays(app, 574, "Можно прийти с собакой?");
   await app.idle();
   const conv = lastConv(app);
-  assert.deepEqual(texts(574), ["Уточню и скоро вам отвечу"]);
+  assert.deepEqual(texts(574), ["Уточним и напишем вам"]);
 
   slowTyping(app, 400);
   const typed = typingCalls(574);
@@ -1805,7 +1805,7 @@ test("«Отправить черновик», а мастер взял диал
   await press(app, `c:take:${conv.id}`);
   await app.idle();
 
-  assert.deepEqual(texts(574), ["Уточню и скоро вам отвечу"]);
+  assert.deepEqual(texts(574), ["Уточним и напишем вам"]);
   assert.equal(conv.status, "admin");
   assert.equal(an.requests.length, 1);
   const owner = tg.sentTo(OWNER).map((m) => m.params.text);
@@ -2395,12 +2395,12 @@ test("ИИ ничего не ответил и сам не уверен — кл
   await app.idle();
 
   // Фразу ИИ не берём: мастера позвал сам бот, и в ней может быть догадка
-  assert.deepEqual(texts(587), ["Уточню и скоро вам отвечу"]);
+  assert.deepEqual(texts(587), ["Уточним и напишем вам"]);
   const conv = lastConv(app);
   assert.equal(conv.status, "waiting");
   assert.equal(cards().length, 1);
   assert.match(cards()[0].params.text, /бот не нашёл, что ответить/);
-  assert.match(cards()[0].params.text, /Клиенту пишу: «Уточню и скоро вам отвечу»/);
+  assert.match(cards()[0].params.text, /Клиенту пишу: «Уточним и напишем вам»/);
   assert.doesNotMatch(cards()[0].params.text, /Черновик бота|красим/);
 });
 
@@ -2652,7 +2652,7 @@ for (const adminBot of [false, true]) {
     await adminSays(app, "Да, и на бороду тоже 10%", src);
     await app.idle();
     assert.equal(an.requests.length, before + 1);
-    assert.deepEqual(texts(595), ["Уточню и скоро отвечу", "Это тоже уточню и скоро отвечу"]);
+    assert.deepEqual(texts(595), ["Уточню и скоро отвечу", "Это тоже уточним"]);
     await adminSays(app, "Да, и на бороду тоже 10%", src, { reply_to_message: { message_id: lastRefTo(app, conv) } });
     await app.idle();
     assert.equal(texts(595).at(-1), "Да, и на бороду тоже 10%");
@@ -2702,7 +2702,7 @@ test("мастер ведёт другой диалог — в карточке 
   await adminSays(app, "Пётр, ждём вас!");
   await app.idle();
   assert.equal(texts(597).at(-1), "Пётр, ждём вас!");
-  assert.deepEqual(texts(598), ["Уточню и скоро отвечу", "Это тоже уточню и скоро отвечу"]);
+  assert.deepEqual(texts(598), ["Уточню и скоро отвечу", "Это тоже уточним"]);
 
   // Взял новый диалог — следующее «ждёт ответа» ему уже не придёт, а пересланное сообщение без подсказки
   await press(app, `c:take:${second.id}`);
@@ -2969,7 +2969,7 @@ test("ИИ сам позвал мастера на новый вопрос, а �
   // отвеченным не считается: бот снова передаёт его мастеру, теперь уже с «уточню»
   await press(app, sendOf(conv));
   await app.idle();
-  assert.deepEqual(delivered(617), [STARTED, "Уточню и скоро вам отвечу"]);
+  assert.deepEqual(delivered(617), [STARTED, "Уточним и напишем вам"]);
   assert.equal(an.requests.length, 3);
   assert.equal(conv.status, "waiting");
   assert.equal(cards().length, 2);
@@ -3258,7 +3258,7 @@ test("«Бот, попробуй ещё» после «уточню»: клие�
 
   // Повтор обещания клиенту не нужен, а вот ответ про парковку, который бот начал печатать, нужен
   assert.equal(an.requests.length, 3);
-  assert.deepEqual(texts(629), [H1, "Парковка есть, во дворе.", "Уточню и скоро вам отвечу"]);
+  assert.deepEqual(texts(629), [H1, "Парковка есть, во дворе.", "Уточним и напишем вам"]);
   assert.equal(conv.status, "waiting");
   assert.equal(conv.handoff.question, "А студентам скидка есть?");
 });
@@ -3394,7 +3394,7 @@ test("mayHold: напоминание после «уточню» — не по�
   assert.equal(app.mayHold(conv, "Про собаку ещё уточняю.", true), false);
   conv.messages.push({ role: "client", text: "А сколько стоит стрижка?", seq: 4, at: 4 });
   assert.equal(app.mayHold(conv, STARTED, true), true);
-  assert.equal(app.mayHold(conv, "Уточню и скоро вам отвечу", false), false); // стандартную фразу не повторяем
+  assert.equal(app.mayHold(conv, "Уточним и напишем вам", false), false); // стандартную фразу не повторяем
   assert.equal(app.mayHold(conv, DOG_HOLD, true), false); // слово в слово то же самое
   assert.equal(app.mayHold(conv, "", true), false);
 });
@@ -3565,7 +3565,7 @@ test("черновик из неотправленного не ушёл и с �
   // «Отправить ещё раз»: остаток встаёт перед вопросом про собаку, а тот отвеченным не считается
   await press(app, sendOf(conv));
   await app.idle();
-  assert.deepEqual(delivered(642), [STARTED, WHERE, "Уточню и скоро вам отвечу"]);
+  assert.deepEqual(delivered(642), [STARTED, WHERE, "Уточним и напишем вам"]);
   assert.deepEqual(
     conv.messages.map((m) => [m.role, m.text]),
     [
@@ -3573,7 +3573,7 @@ test("черновик из неотправленного не ушёл и с �
       ["bot", STARTED],
       ["bot", WHERE],
       ["client", "А с собакой можно?"],
-      ["bot", "Уточню и скоро вам отвечу"],
+      ["bot", "Уточним и напишем вам"],
     ]
   );
   assert.equal(conv.status, "waiting");
@@ -4557,7 +4557,7 @@ for (const [chatId, button, name] of [
 ]) {
   test(`подтверждение записи не ушло, мастер отменил эту запись из панели, потом «${name}» — после «запись отменена» бот не досылает «записал вас»`, async () => {
     const app = await makeApp();
-    const DONE = "Готово! Записал вас на завтра, 12:00.";
+    const DONE = "Готово! Записали вас на завтра, 12:00.";
     an.respond = (body, n) =>
       n === 1
         ? toolUse("create_booking", { service_id: "s2", date: "2026-11-06", time: "12:00", staff_id: "m1", client_name: "Иван", phone: null, comment: null })
@@ -4587,7 +4587,7 @@ for (const [chatId, button, name] of [
     assert.equal(conv.unsent, null);
     assert.equal(an.requests.length, asked + 1);
     assert.ok(isRecheck(an.requests.at(-1).body));
-    assert.ok(!JSON.stringify(an.requests.at(-1).body.messages).includes("Записал вас"), "недосланное ИИ не видит: мастер написал после него");
+    assert.ok(!JSON.stringify(an.requests.at(-1).body.messages).includes("Записали вас"), "недосланное ИИ не видит: мастер написал после него");
   });
 }
 
@@ -5198,7 +5198,7 @@ test("пока вопрос ждёт мастера, на новое тоже н
   await clientSays(app, 724, "А студентам скидка есть?");
   await app.idle();
 
-  assert.deepEqual(delivered(724), [HOLD, "Это тоже уточню и скоро отвечу"]);
+  assert.deepEqual(delivered(724), [HOLD, "Это тоже уточним"]);
   assert.equal(conv.status, "waiting");
   assert.equal(conv.handoff.question, "Можно прийти с собакой?\nА студентам скидка есть?");
   assert.equal(conv.handoff.draft, `${DRAFT}\n\nСтудентам, кажется, скидка 10%.`);
@@ -5210,13 +5210,13 @@ test("пока вопрос ждёт мастера, на новое тоже н
   await press(app, `c:send:${conv.id}:${first}`);
   await app.idle();
   assert.match(tg.of("answerCallbackQuery").at(-1).params.text, /Черновик обновился/);
-  assert.deepEqual(delivered(724), [HOLD, "Это тоже уточню и скоро отвечу"]);
+  assert.deepEqual(delivered(724), [HOLD, "Это тоже уточним"]);
 
   const sendNew = cards()[1].params.reply_markup.inline_keyboard.flat().find((b) => /^c:send:/.test(b.callback_data)).callback_data;
   assert.equal(sendNew, `c:send:${conv.id}:${conv.handoff.v}`);
   await press(app, sendNew);
   await app.idle();
-  assert.deepEqual(delivered(724), [HOLD, "Это тоже уточню и скоро отвечу", DRAFT, "Студентам, кажется, скидка 10%."]);
+  assert.deepEqual(delivered(724), [HOLD, "Это тоже уточним", DRAFT, "Студентам, кажется, скидка 10%."]);
   assert.equal(conv.status, "bot");
 });
 
@@ -5531,13 +5531,13 @@ test("на первый вопрос черновика нет, на второ�
   an.respond = () => unsure("Студентам скидка 10%.");
   await clientSays(app, 743, "А студентам скидка есть?");
   await app.idle();
-  assert.deepEqual(delivered(743), [HOLD, "Это тоже уточню и скоро отвечу"]);
+  assert.deepEqual(delivered(743), [HOLD, "Это тоже уточним"]);
   assert.equal(conv.handoff.question, "Можно прийти с собакой?\nА студентам скидка есть?");
   assert.match(card().params.text, /Черновик бота — только на последний вопрос: «Студентам скидка 10%\.»/);
 
   await press(app, `c:send:${conv.id}:${conv.handoff.v}`);
   await app.idle();
-  assert.deepEqual(delivered(743), [HOLD, "Это тоже уточню и скоро отвечу", "Студентам скидка 10%."]);
+  assert.deepEqual(delivered(743), [HOLD, "Это тоже уточним", "Студентам скидка 10%."]);
   assert.equal(conv.status, "waiting");
   assert.equal(conv.handoff.question, "Можно прийти с собакой?");
   assert.equal(conv.handoff.draft, "");
@@ -5559,7 +5559,7 @@ test("кнопка «Отправить черновик» без номера �
   await press(app, ["c:send", conv.id].join(":")); // кнопка прошлой версии — без номера карточки
   await app.idle();
   assert.match(tg.of("answerCallbackQuery").at(-1).params.text, /Черновик обновился/);
-  assert.deepEqual(delivered(744), ["Это тоже уточню и скоро отвечу"]);
+  assert.deepEqual(delivered(744), ["Это тоже уточним"]);
 
   failSends(744, { times: 1 });
   await press(app, `c:send:${conv.id}:${conv.handoff.v}`);
@@ -5571,7 +5571,7 @@ test("кнопка «Отправить черновик» без номера �
   assert.equal(again.callback_data, `c:send:${conv.id}:${conv.handoff.v}`);
   await press(app, again.callback_data);
   await app.idle();
-  assert.deepEqual(delivered(744), ["Это тоже уточню и скоро отвечу", UNSURE, "Студентам, кажется, скидка 10%."]);
+  assert.deepEqual(delivered(744), ["Это тоже уточним", UNSURE, "Студентам, кажется, скидка 10%."]);
 });
 
 test("клиент поставил 👍 на ответ мастера, а вопрос, который он задал, пока мастер печатал, остался без ответа, — «Вернуть боту» всё равно перечитывает переписку", async () => {

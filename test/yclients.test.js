@@ -242,7 +242,7 @@ test("ошибка сервиса сразу зовёт мастера, влад
   assert.match(texts(OWNER), /Сервис недоступен/);
   assert.match(texts(OWNER), /request-test/);
   assert.match(texts(OWNER), /Нужен ответ мастера/);
-  assert.match(texts(CLIENT), /Уточню/);
+  assert.match(texts(CLIENT), /Уточним и напишем вам/);
   assert.doesNotMatch(texts(CLIENT), /YCLIENTS|Цена с карт|503/);
   assert.doesNotMatch(JSON.stringify(tg.calls), /partner-test-only|client@example.test/);
   assert.equal(c.messages.length, 1);
