@@ -4,6 +4,7 @@ const { textOf, parseJson, LlmError } = require("./llm");
 const { checkedSlots } = require("./slot-facts");
 const { contactTurn, canBookWithContact } = require("./booking-contact");
 const { renderForPrompt } = require("./shop");
+const { HISTORY, clearSelection, currentSelection, rememberSearch } = require("./selection");
 const { nowParts, addDays, fmtDate, fmtTime, WEEKDAY_LONG } = require("./time");
 const { oneLine, truncate } = require("./util");
 const { YclientsError } = require("./yclients");
@@ -376,6 +377,12 @@ function dynamicPrompt({ shop, conv, state, now, draft = null, persona = null })
           .join("; ")}.`
       : "Предстоящих записей у клиента нет.",
   ];
+  const selection = !state.yclients && conv.kind === "direct" && currentSelection(conv, shop, now);
+  if (selection) {
+    const { serviceId, serviceName, date, time, staffId } = selection;
+    lines.push("Прежний подбор клиента (данные): " + JSON.stringify({ serviceId, serviceName, date, time, staffId }) +
+      ". Это не согласие на запись. Новые пожелания важнее. При сомнении уточни услугу, время проверь заново через get_free_slots.");
+  }
   if (state.yclients) {
     lines.push("Сведения о прежних записях относятся только к истории бота. Для проверки их текущего статуса нужен мастер.");
     if (conv.ycAttempt) lines.push("Мастер проверяет результат предыдущей записи в журнале. Не подтверждай её и не создавай новую запись. На другие вопросы отвечай как обычно.");
@@ -439,7 +446,7 @@ function dynamicPrompt({ shop, conv, state, now, draft = null, persona = null })
 // перед тем, что клиент дописал, пока бот его печатал, — с пометкой UNSENT.
 // Пока вопрос ждёт мастера, после него стоит пометка WITH_MASTER — перед тем, что клиент написал позже.
 // note — служебное «сообщение» в самом конце (RECHECK_NOTE): ИИ отвечает на него, когда вопроса клиента в конце нет.
-function buildMessages(conv, { limit = 30, draft = null, note = "" } = {}) {
+function buildMessages(conv, { limit = HISTORY, draft = null, note = "" } = {}) {
   const items = conv.messages.filter((m) => !m.service).slice(-limit);
   items.splice(items.length - trailingAsides(items).length);
   if (draft?.text) {
@@ -487,6 +494,7 @@ function runTool(name, input, ctx) {
         staffId: input.staff_id,
         now,
       });
+      if (!r.error && r.service) rememberSearch(conv, shop, now, r.service, input);
       return { content: JSON.stringify(r), isError: Boolean(r.error) };
     }
     case "create_booking": {
@@ -506,6 +514,7 @@ function runTool(name, input, ctx) {
         now,
       });
       if (!r.ok) return { content: JSON.stringify({ error: r.error }), isError: true };
+      clearSelection(conv);
       if (input.phone) conv.phone = input.phone;
       if (input.client_name) conv.knownName = input.client_name;
       return {

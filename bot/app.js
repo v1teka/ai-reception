@@ -5,6 +5,7 @@ const { YclientsApi, YclientsError } = require("./yclients");
 const { YclientsBooking, handoff: ycHandoff, reply: ycReply } = require("./yclients-booking");
 const { editContact } = require("./booking-contact");
 const { localOffer, rememberOffer } = require("./slot-offer");
+const { onSelectionMessage, resumeSelection } = require("./selection");
 const { typingDuration, splitReply } = require("./typing");
 const { upcomingBookings, bookingLabel, minutesUntilStart } = require("./schedule");
 const { nowParts, fmtTime } = require("./time");
@@ -505,6 +506,7 @@ class App {
   async onClientMessage(msg, transport, content = this.messageContent(msg)) {
     const conv = this.getConv(transport, msg.from);
     const now = this.now();
+    if (!this.state.yclients && conv.kind === "direct") onSelectionMessage(conv, this.shop, now, content.text || "");
     if (!conv.session || conv.session.closed || now - conv.updatedAt > 12 * HOUR) {
       conv.session = { startedAt: now, booked: false, closed: false };
     }
@@ -682,6 +684,8 @@ class App {
     if (!yc && !options.persona && !options.recheck && !options.draft && pending.length === 1 && !pending[0].reaction) {
       const updated = editContact(this.state, conv, pending[0], this.now());
       if (updated) return updated;
+      const resume = resumeSelection(conv, this.shop, this.now());
+      if (resume) return resume;
       const offer = localOffer({ state: this.state, shop: this.shop, conv, now: this.now() });
       if (offer) return offer;
     }

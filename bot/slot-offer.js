@@ -3,6 +3,7 @@
 const { addDays, fmtTime, nowParts, parseTime, weekdayOf, MONTHS_GEN } = require("./time");
 const { hoursKnown } = require("./shop");
 const { freeStarts, upcomingBookings } = require("./schedule");
+const { rememberSearch } = require("./selection");
 
 const offsets = { сегодня: 0, завтра: 1, послезавтра: 2 };
 const weekdays = { mon: "в понедельник", tue: "во вторник", wed: "в среду", thu: "в четверг", fri: "в пятницу", sat: "в субботу", sun: "в воскресенье" };
@@ -196,7 +197,7 @@ function rememberOffer(conv, shop, offer) {
   conv.offer = { ...offer, after: conv.msgCount };
   const service = offer.ids.length === 1 && shop.services.find(s => s.id === offer.ids[0]);
   if (service) {
-    conv.selection = { serviceId: service.id, serviceName: service.name, at: offer.at };
+    rememberSearch(conv, shop, offer.at, service, { date_from: offer.date }, offer);
   } else {
     delete conv.selection;
   }
