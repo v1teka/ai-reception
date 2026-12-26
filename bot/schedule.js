@@ -1,6 +1,7 @@
 // Расписание: слоты, свободное время, записи.
 // Услуга занимает N слотов подряд (обычно 1–4). Время начала — по сетке слотов от открытия.
 const {
+  MONTHS_GEN,
   nowParts,
   isDate,
   addDays,
@@ -57,13 +58,39 @@ function busyIntervals(state, shop, staffId, date) {
   return [...real, ...demoBusy(shop, staffId, date)];
 }
 
+// Сегодня — первый день горизонта. Граница общая для подбора и ответа о дате открытия.
+function bookingWindow(shop, today, date) {
+  const lastDate = addDays(today, shop.bookingDays - 1);
+  const opensOn = date > lastDate ? addDays(date, 1 - shop.bookingDays) : undefined;
+  return { lastDate, opensOn };
+}
+
+// Простой запрос с одной датой, в том числе до выбора услуги. Составные
+// вопросы и операции с существующей записью остаются в обычном диалоге.
+function openingReply(shop, text, now) {
+  const normalized = text.toLowerCase().trim().replace(/\s+/g, " ");
+  const match = /^(?:(?:можно|хочу|нужна|когда откроется) )?(?:(?:записаться|запись|запишите(?: меня)?) )?(?:(?:в|на|а) (20[0-9]{2}) год )?на (\d{1,2}) ([а-я]+)(?: (20[0-9]{2})(?: года)?)?(?: запись)?[?!.]?$/.exec(normalized);
+  if (!match || !normalized.includes("запис") || (match[1] && match[4]) || !hoursKnown(shop)) return;
+  const month = MONTHS_GEN.indexOf(match[3]) + 1;
+  if (!month) return;
+  const today = nowParts(shop.timezone, now).date;
+  const year = match[1] || match[4];
+  const md = String(month).padStart(2, "0") + "-" + match[2].padStart(2, "0");
+  const target = (year || Number(today.slice(0, 4)) + Number(md < today.slice(5))) + "-" + md;
+  if (!isDate(target) || !dayHours(shop, target)) return;
+  const { opensOn } = bookingWindow(shop, today, target);
+  if (!opensOn) return;
+  const label = date => fmtDate(date).split(", ")[1] + " " + date.slice(0, 4);
+  return `На ${label(target)} запись откроется ${label(opensOn)}. Посмотреть время пораньше?`;
+}
+
 // Все допустимые времена начала услуги длиной `slots` у мастера в этот день.
 function freeStarts(state, shop, { date, staffId, slots, now = Date.now() }) {
   const h = dayHours(shop, date);
   if (!h) return [];
   const today = nowParts(shop.timezone, now);
   const dayDiff = diffDays(date, today.date);
-  if (dayDiff < 0 || dayDiff >= shop.bookingDays) return [];
+  if (dayDiff < 0 || bookingWindow(shop, today.date, date).opensOn) return [];
   const step = shop.slotMinutes;
   const need = slots * step;
   const busy = busyIntervals(state, shop, staffId, date);
@@ -96,7 +123,8 @@ function findFreeSlots(state, shop, { serviceId, dateFrom, days, staffId, now = 
   for (let i = 0; i < n; i++) {
     const date = addDays(from, i);
     const h = dayHours(shop, date);
-    const day = { date, label: fmtDateRelative(date, today), staff: [] };
+    const { opensOn } = bookingWindow(shop, today, date);
+    const day = { date, opensOn, label: fmtDateRelative(date, today), staff: [] };
     if (!h) {
       day.closed = true;
       result.push(day);
@@ -118,8 +146,9 @@ function findFreeSlots(state, shop, { serviceId, dateFrom, days, staffId, now = 
   return {
     service: { id: service.id, name: service.name, price: service.price, duration: fmtDuration(service.slots * shop.slotMinutes) },
     days: result,
+    lastDate: bookingWindow(shop, today, from).lastDate,
     note:
-      diffDays(addDays(from, n - 1), today) >= shop.bookingDays
+      result.some(day => day.opensOn)
         ? `Запись открыта только на ${shop.bookingDays} дн вперёд.`
         : undefined,
   };
@@ -227,6 +256,7 @@ function bookingForTool(b, shop, now) {
 }
 
 module.exports = {
+  openingReply,
   nextBookingId,
   dayHours,
   demoBusy,
