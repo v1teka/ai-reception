@@ -7,6 +7,7 @@ const { nowParts, addDays, fmtDate, fmtTime, WEEKDAY_LONG } = require("./time");
 const { oneLine, truncate } = require("./util");
 const { YclientsError } = require("./yclients");
 const {
+  openingReply,
   findFreeSlots,
   createBooking,
   cancelBooking,
@@ -259,6 +260,7 @@ ${v.bot}
 Запись:
 ${yc ? yclientsRules(yc.mode === "live") : `
 - Свободное время узнавай только через get_free_slots и никогда не придумывай его. Если клиент назвал день — смотри с этого дня; если нет — предложи 2–3 ближайших варианта.
+- В get_free_slots lastDate — последний доступный для поиска день включительно. Для будущей даты бери точный день открытия из opensOn, не вычисляй его самостоятельно и не обещай наличие мест. Закрытый день не предлагай.
 - Услуга занимает несколько слотов подряд (обычно от 1 до 4), инструменты это учитывают сами — просто передавай id услуги.
 - Если непонятно, какая услуга нужна, уточни одним вопросом.
 - Для записи нужны услуга, дата и время из свободных и имя. Телефон попроси, но если клиент не хочет — записывай без него.
@@ -531,6 +533,13 @@ function runTool(name, input, ctx) {
 // kind: "personal", и бот в этом чате не отвечает.
 async function generateReply({ llm, cfg, state, shop, conv, yc = null, draft = null, recheck = false, silentOk = false, persona = null, now = Date.now(), log = console }) {
   const effects = [];
+  if (!state.yclients && !yc && !recheck && !draft && conv.kind === "direct" && (!conv.status || conv.status === "bot")) {
+    const tail = unansweredTail(conv.messages, conv.session?.startedAt);
+    if (tail.length === 1 && tail[0].role === "client" && !tail[0].reaction) {
+      const text = openingReply(shop, tail[0].text, now);
+      if (text) return { kind: "reply", text, effects };
+    }
+  }
   const deadline = Date.now() + cfg.llmTimeoutMs;
   const messages = buildMessages(conv, { draft, note: recheck ? RECHECK_NOTE : "" });
   if (!messages.length || messages[messages.length - 1].role !== "user") {
