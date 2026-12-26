@@ -1,6 +1,7 @@
 // ИИ-администратор: отвечает клиенту, смотрит свободное время и записывает через инструменты.
 // Итог каждого хода — JSON: ответ + уверенность + нужен ли мастер.
 const { textOf, parseJson, LlmError } = require("./llm");
+const { checkedSlots } = require("./slot-facts");
 const { contactTurn } = require("./booking-contact");
 const { renderForPrompt } = require("./shop");
 const { nowParts, addDays, fmtDate, fmtTime, WEEKDAY_LONG } = require("./time");
@@ -260,6 +261,7 @@ ${v.bot}
 Запись:
 ${yc ? yclientsRules(yc.mode === "live") : `
 - Свободное время узнавай только через get_free_slots и никогда не придумывай его. Если клиент назвал день — смотри с этого дня; если нет — предложи 2–3 ближайших варианта.
+- Времена в times — возможные начала только запрошенной услуги. Нельзя судить по ним о загрузке дня. Укажи шаг stepMinutes в диапазоне, не соединяй интервалы через перерывы, не приписывай время другому мастеру.
 - В get_free_slots lastDate — последний доступный для поиска день включительно. Для будущей даты бери точный день открытия из opensOn, не вычисляй его самостоятельно и не обещай наличие мест. Закрытый день не предлагай.
 - Услуга занимает несколько слотов подряд (обычно от 1 до 4), инструменты это учитывают сами — просто передавай id услуги.
 - Если непонятно, какая услуга нужна, уточни одним вопросом.
@@ -559,6 +561,7 @@ async function generateReply({ llm, cfg, state, shop, conv, yc = null, draft = n
   } : baseSchema;
   const tools = yc ? yclientsTools(yc.link.mode === "live") : TOOLS;
   const used = new Set();
+  let slotResult;
   let corrected = false;
   const changed = () => (state.yclients || null) !== (yc?.link || null);
 
@@ -603,6 +606,10 @@ async function generateReply({ llm, cfg, state, shop, conv, yc = null, draft = n
           } else {
             try {
               r = runTool(tu.name, tu.input || {}, { state, shop, conv, now });
+              if (tu.name === "get_free_slots") {
+                // Не подменяем общий ответ данными лишь одного из нескольких запросов.
+                slotResult = slotResult === undefined && !r.isError ? JSON.parse(r.content) : null;
+              }
             } catch (e) {
               log.error("Инструмент", tu.name, e);
               r = { content: JSON.stringify({ error: "внутренняя ошибка инструмента" }), isError: true };
@@ -666,7 +673,8 @@ async function generateReply({ llm, cfg, state, shop, conv, yc = null, draft = n
           effects,
         };
       }
-      return { kind: "reply", text: reply, confidence, effects };
+      const text = effects.length || yc ? reply : checkedSlots(reply, slotResult);
+      return { kind: "reply", text, confidence, effects };
     }
     return { kind: "error", reason: "ИИ сделал слишком много шагов", effects };
   } catch (e) {

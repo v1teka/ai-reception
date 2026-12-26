@@ -146,6 +146,7 @@ function findFreeSlots(state, shop, { serviceId, dateFrom, days, staffId, now = 
   return {
     service: { id: service.id, name: service.name, price: service.price, duration: fmtDuration(service.slots * shop.slotMinutes) },
     days: result,
+    stepMinutes: shop.slotMinutes,
     lastDate: bookingWindow(shop, today, from).lastDate,
     note:
       result.some(day => day.opensOn)
