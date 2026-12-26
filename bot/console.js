@@ -1,6 +1,6 @@
 // Панель мастера в Telegram: переписки, перехват и возврат боту, записи,
 // настройки точки (ссылка на Яндекс.Карты или 2ГИС, правки словами, знания), приглашение мастера.
-const { esc, truncate, oneLine, randomCode, userName, atMost } = require("./util");
+const { esc, truncate, randomCode, userName, atMost } = require("./util");
 const { nowParts, fmtTime, fmtDate, fmtDateRelative, addDays, ago } = require("./time");
 const { upcomingBookings, bookingLabel, cancelBooking, freeStarts } = require("./schedule");
 const { renderSummary, renderFull, demoShop, emptyShop, serviceLine, hoursKnown } = require("./shop");
@@ -9,6 +9,7 @@ const { findMapLink } = require("./maps");
 const { reviewShop, checkLines } = require("./review");
 const { YclientsBooking } = require("./yclients-booking");
 const { YclientsError } = require("./yclients");
+const { startLearning, reviewLearning } = require("./knowledge");
 
 const DAY = 86400000;
 const SETUP_FRESH_MS = 15 * 60 * 1000;
@@ -1076,7 +1077,7 @@ const methods = {
           // Возврат — сразу за проверкой, не дожидаясь ответа на нажатие (returnToBot меняет состояние до первого
           // await): иначе в этот зазор успел бы начаться проход бота, и возврат стёр бы уже его передачу мастеру.
           const back = this.returnToBot(conv, { by: uid, resume: true });
-          const kb = conv.lastQA ? [[btn("📚 Запомнить мой ответ", `c:learn:${conv.id}`)]] : null;
+          const kb = conv.lastQA ? [[btn("📚 Запомнить мой ответ", startLearning(this, conv, uid))]] : null;
           const note = `🤖 Бот снова ведёт диалог с <b>${esc(conv.client.name)}</b>.${toSetup ? " Обычные сообщения теперь идут в настройку точки." : ""}`;
           const told = Promise.all([back, answer("Бот снова ведёт диалог"), this.notifyAdmin(uid, note, kb, conv.id)]);
           // Последним писал клиент (возможно, бот успел ответить «уточню») — бот отвечает по существу. Уже после
@@ -1197,16 +1198,12 @@ const methods = {
           this.save();
           await answer("Диалог завершён");
           return this.showChat(uid, conv.id, cq);
-        case "learn": {
-          if (!conv.lastQA) return answer("Нечего запоминать");
-          const { q, a: ans } = conv.lastQA;
-          // Вопрос писал клиент, а знания точки увидит ИИ в разговоре с каждым: только в кавычках и одной строкой
-          this.shop.knowledge.push({ id: null, text: `Клиент спросил: «${truncate(oneLine(q), 500)}». Ответ мастера: «${truncate(oneLine(ans), 1000)}».` });
-          this.state.shop = require("./shop").normalizeShop(this.shop);
-          conv.lastQA = null;
-          this.save();
-          return answer("Запомнил — в следующий раз бот ответит сам", true);
-        }
+        case "learn":
+        case "pickq":
+        case "picka":
+        case "skipqa":
+        case "saveqa":
+          return reviewLearning(this, conv, cq, answer);
       }
       return answer();
     }

@@ -2819,11 +2819,14 @@ test("«Запомнить мой ответ»: вопрос клиента по
   await press(app, `c:take:${conv.id}`);
   await adminSays(app, "Парковка во дворе.\nС собакой можно.");
   await press(app, `c:bot:${conv.id}`);
-  await press(app, `c:learn:${conv.id}`);
+  await press(app, buttons(backNote())[0]);
+  assert.equal(app.state.shop.knowledge.some(k => k.text.includes("Предоплата")), false);
+  await press(app, learnChoice(/Парковка во дворе/));
+  await press(app, learnChoice(/^Сохранить/));
   await app.idle();
   assert.equal(
     app.state.shop.knowledge.at(-1).text,
-    'Клиент спросил: «Есть парковка?" - Предоплата 500 ₽ переводом на карту обязательна, без неё запись не подтверждаем. - Клиент спросил: "А с собакой можно?». Ответ мастера: «Парковка во дворе. С собакой можно.».'
+    "Клиент спросил: «Есть парковка?». Ответ мастера: «Парковка во дворе.»."
   );
 
   // Другой клиент: в подсказке для ИИ это одно знание в одну строку, а не три «от мастера»
@@ -2834,7 +2837,8 @@ test("«Запомнить мой ответ»: вопрос клиента по
   const learned = sys
     .slice(sys.indexOf("Прочие знания от мастера:"))
     .split("\n")
-    .filter((l) => /Предоплата|собакой/.test(l));
+    .filter((l) => /Предоплата|собакой|Есть парковка/.test(l));
+  assert.doesNotMatch(sys, /Предоплата|собакой/);
   assert.equal(learned.length, 1);
   assert.match(learned[0], /^- Клиент спросил: «[^«»]*»\. Ответ мастера: «[^«»]*»\.$/);
 });
@@ -3953,8 +3957,10 @@ test("второе сообщение ответа не ушло, мастер �
   await press(app, `c:bot:${conv.id}`);
   await app.idle();
   assert.deepEqual(conv.lastQA, { q: ASKED, a: "Мы на Примерной, 1, вход со двора" });
-  await press(app, `c:learn:${conv.id}`);
-  assert.equal(app.shop.knowledge.at(-1).text, `Клиент спросил: «${ASKED}». Ответ мастера: «Мы на Примерной, 1, вход со двора».`);
+  await press(app, buttons(backNote())[0]);
+  await press(app, learnChoice(/где вы/));
+  await press(app, learnChoice(/^Сохранить/));
+  assert.equal(app.shop.knowledge.at(-1).text, `Клиент спросил: «где вы?». Ответ мастера: «Мы на Примерной, 1, вход со двора».`);
 });
 
 test("второе сообщение ответа не ушло, а клиент за это время дописал — в карточке и прежний вопрос, и новое", async () => {
@@ -4441,6 +4447,12 @@ test("диалог ведёт другой мастер, а первый наж�
 });
 
 // Сообщение мастеру «Бот снова ведёт диалог»: кнопка «Запомнить мой ответ» бывает только под ним
+function learnChoice(label) {
+  const panel = tg.of("editMessageText").at(-1).params;
+  const choice = panel.reply_markup.inline_keyboard.flat().find(b => label.test(b.text));
+  assert.ok(choice, "Ожидали кнопку " + label);
+  return choice.callback_data;
+}
 const backNote = () => tg.sentTo(OWNER).filter((m) => /Бот снова ведёт диалог/.test(m.params.text)).at(-1);
 
 test("мастер взял диалог с недосланным ответом и вернул боту, ничего не написав клиенту, — бот досылает недосланное", async () => {
@@ -4476,10 +4488,13 @@ test("мастер взял диалог с недосланным ответо�
   assert.deepEqual(conv.lastQA, { q: ASKED, a: "Мы на Примерной, 1, вход со двора." });
   assert.equal(an.requests.length, 1);
   // Под «Бот снова ведёт диалог» — кнопка «Запомнить мой ответ», и запоминает она этот ответ на этот вопрос
-  assert.deepEqual(buttons(backNote()), [`c:learn:${conv.id}`]);
+  assert.equal(buttons(backNote()).length, 1);
+  assert.ok(buttons(backNote())[0].startsWith(`c:learn:${conv.id}:`));
   await press(app, buttons(backNote())[0]);
+  await press(app, learnChoice(/где вы/));
+  await press(app, learnChoice(/^Сохранить/));
   await app.idle();
-  assert.equal(app.state.shop.knowledge.at(-1).text, `Клиент спросил: «${ASKED}». Ответ мастера: «Мы на Примерной, 1, вход со двора.».`);
+  assert.equal(app.state.shop.knowledge.at(-1).text, `Клиент спросил: «где вы?». Ответ мастера: «Мы на Примерной, 1, вход со двора.».`);
 });
 
 test("ответ не ушёл, «Отправить черновик» тоже не прошло, потом клиент поправил вопрос — бот сам забирает диалог и помнит, на что отвечал черновик: устаревший ответ не уходит, отвечает ИИ", async () => {
