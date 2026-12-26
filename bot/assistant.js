@@ -2,7 +2,7 @@
 // Итог каждого хода — JSON: ответ + уверенность + нужен ли мастер.
 const { textOf, parseJson, LlmError } = require("./llm");
 const { checkedSlots } = require("./slot-facts");
-const { contactTurn } = require("./booking-contact");
+const { contactTurn, canBookWithContact } = require("./booking-contact");
 const { renderForPrompt } = require("./shop");
 const { nowParts, addDays, fmtDate, fmtTime, WEEKDAY_LONG } = require("./time");
 const { oneLine, truncate } = require("./util");
@@ -269,6 +269,7 @@ ${yc ? yclientsRules(yc.mode === "live") : `
 - Если непонятно, какая услуга нужна, уточни одним вопросом.
 - Для записи нужны услуга, дата и время из свободных и имя. Телефон попроси, но если клиент не хочет — записывай без него.
 - Когда всё известно и клиент согласился на конкретное время — вызывай create_booking. «На ближайшее» или «на любое» — ещё не согласие: назови время и дождись «да». Потом подтверди одной короткой фразой, как сказал бы человек: услуга, день и время, мастер, адрес.
+- Если клиент назвал телефон при оформлении нового визита, он относится к новому визиту. Прежние записи не меняй. Сам номер не означает согласие на время.
 - Никогда не отменяй и не пересоздавай запись ради изменения контактов. Если попросили изменить контакт и запрос дошёл до тебя, передай его администратору.
 - Перенос: cancel_booking старой записи и create_booking новой. Отмена — cancel_booking: клиент просит отменить — отменяй сразу, разрешение мастера на это не нужно, даже если по правилам точки отменять уже поздно (о правиле можно коротко напомнить).`}
 
@@ -468,9 +469,12 @@ function runTool(name, input, ctx) {
     throw new Error("Локальная запись отключена для филиала YCLIENTS");
   }
   if (["cancel_booking", "create_booking"].includes(name) &&
-      unansweredTail(conv.messages || []).some(m => m.role === "client" && contactTurn(m.text)) &&
-      upcomingBookings(state, shop, { clientKey: conv.id, now }).length) {
-    return { content: JSON.stringify({ error: "Не меняй запись при уточнении телефона. Передай вопрос администратору." }), isError: true };
+      unansweredTail(conv.messages || []).some(m => m.role === "client" && contactTurn(m.text))) {
+    const own = upcomingBookings(state, shop, { clientKey: conv.id, now });
+    if (own.length && (name === "cancel_booking" || ctx.effects?.some(e => e.type === "booked") ||
+        !canBookWithContact(conv, now, own, input, shop))) {
+      return { content: JSON.stringify({ error: "Не меняй запись при уточнении телефона. Передай вопрос администратору." }), isError: true };
+    }
   }
   switch (name) {
     case "get_free_slots": {
@@ -649,7 +653,7 @@ async function generateReply({ llm, cfg, state, shop, conv, yc = null, draft = n
             r = { content: JSON.stringify(value), isError: Boolean(value.error) };
           } else {
             try {
-              r = runTool(tu.name, tu.input || {}, { state, shop, conv, now });
+              r = runTool(tu.name, tu.input || {}, { state, shop, conv, now, effects });
               if (tu.name === "get_free_slots") {
                 // Не подменяем общий ответ данными лишь одного из нескольких запросов.
                 slotResult = slotResult === undefined && !r.isError ? JSON.parse(r.content) : null;
