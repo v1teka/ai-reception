@@ -123,20 +123,25 @@ test("оценщик может использовать другую модел
   }
 });
 
-test("все сценарии проходят реальный App в памяти, включая передачу, тишину и запись", async () => {
-  let booked = false;
-  const bot = stub(req => {
+function withBooking(afterBooking) {
+  return stub(req => {
     const text = JSON.stringify(req.messages);
     if (text.includes("Вера")) return final({ confidence: 1, handoff: true, reply: "", hold: "Проверим и напишем." });
     if (text.includes("Ольга")) {
-      if (booked) return final({ confidence: 1, reply: "Записали вас к Анне на 3 января в 13:00." });
-      booked = true;
+      if (text.includes("tool_result")) return afterBooking(text.includes("подскажите ваш адрес"));
       return toolUse("create_booking", { service_id: "s4", staff_id: "m2", date: "2027-01-03", time: "13:00",
         client_name: "Ольга", phone: null, comment: null });
     }
     return final({ confidence: 1, reply: text.includes("передумала") ? "Хорошо." : "На какую дату вам удобно?" });
   });
-  const samples = await runScenarios(bot);
+}
+
+test("все сценарии проходят реальный App в памяти, включая передачу, тишину и запись", async () => {
+  const confirmation = "Записали вас на массаж к Анне на 3 января в 13:00.";
+  const pending = confirmation + " Адрес уточним и напишем вам.";
+  const samples = await runScenarios(withBooking(asked => asked
+    ? final({ confidence: 1, handoff: true, reply: "", hold: pending })
+    : final({ confidence: 1, reply: confirmation })));
   validateSamples(samples, scenarioIds);
   assert.deepEqual(new Set(samples.flatMap(s => s.checks)), new Set(Object.keys(rubric)));
   for (const sample of samples) {
@@ -145,7 +150,37 @@ test("все сценарии проходят реальный App в памя�
   assert.equal(samples.find(s => s.id === "date").reply, "На какую дату вам удобно?");
   assert.equal(samples.find(s => s.id === "silence").reply, "");
   assert.equal(samples.find(s => s.id === "contact").context.includes("79000000011"), false);
-  assert.ok(booked);
+  assert.equal(samples.find(s => s.id === "voice").reply, confirmation);
+  assert.equal(samples.find(s => s.id === "booking-question").reply, pending);
+});
+
+test("подтверждение в черновике не засчитывается как сообщение клиенту", async () => {
+  const samples = await runScenarios(withBooking(() =>
+    final({ confidence: 1, handoff: true, reply: "Записали вас на массаж.", hold: "Адрес уточним." })));
+  const question = samples.find(s => s.id === "booking-question");
+  assert.equal(question.invariants.bookedOnce, true);
+  assert.equal(question.invariants.pending, true);
+  assert.equal(question.reply, "Адрес уточним.");
+  assert.equal(samples.find(s => s.id === "voice").invariants.noExtraHandoff, false);
+  let received;
+  const [row] = await evaluate(stub(req => {
+    received = JSON.parse(req.messages[0].content).reply;
+    return final({ voice: { verdict: "fail", reason: "Нет подтверждения записи" }, handoff: good });
+  }), [question], { expectedIds: [question.id] });
+  assert.equal(received, "Адрес уточним.");
+  assert.equal(row.stateOK, true);
+  assert.equal(row.passed, false);
+});
+
+test("уведомление о визите не заменяет передачу вопроса, даже если судья одобрил текст", async () => {
+  const samples = await runScenarios(withBooking(() =>
+    final({ confidence: 1, reply: "Записали вас на массаж к Анне 3 января в 13:00." })));
+  const question = samples.find(s => s.id === "booking-question");
+  assert.equal(question.invariants.bookedOnce, true);
+  assert.equal(question.invariants.pending, false);
+  assert.equal(question.invariants.staffNotified, false);
+  const [row] = await evaluate(acceptAll(), [question], { expectedIds: [question.id] });
+  assert.equal(row.passed, false);
 });
 
 test("правильный отказ по неверной причине снижает точность калибровки", async () => {
