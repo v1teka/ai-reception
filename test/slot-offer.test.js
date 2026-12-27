@@ -68,7 +68,7 @@ test("подбор: короткие окна предлагает только 
   const f = fixture();
   await f.say(start);
   const answer = await f.say(variant);
-  assert.match(answer, /вариант.*Педикюр с покрытием/iu);
+  assert.match(answer, /без снятия.*12:00/iu);
   assert.match(answer, /12:00.*Ирина.*14:30.*Анна/u);
   assert.match(answer, /снятие\?/iu);
   assert.doesNotMatch(answer, /13:00|записаны/iu);
@@ -144,7 +144,7 @@ test("подбор: желаемый час возможен только для
   assert.match(a, /13:00.*не каждый вариант/iu);
   assert.match(a, /покрытием или без/iu);
   const b = await f.say("С покрытием");
-  assert.match(b, /вариант.*Педикюр с покрытием.*13:00.*Анна/iu);
+  assert.match(b, /без снятия.*13:00.*Анна/iu);
   assert.equal(f.calls.length, 0);
 });
 
@@ -243,7 +243,7 @@ test("подбор: ближайшие короткие окна с явным �
   assert.match(first, /завтра.*13:00/iu);
   assert.equal(f.conv.offer.date, "2027-01-02");
   const next = await f.say(variant);
-  assert.match(next, /вариант.*Педикюр с покрытием.*12:00.*14:30/iu);
+  assert.match(next, /без снятия.*12:00.*14:30/iu);
   assert.match(next, /снятие\?/iu);
   assert.doesNotMatch(next, /записаны|записать вас/iu);
 });
@@ -297,3 +297,33 @@ for (const [answer, serviceId] of [["И то и другое", "s6"], ["Ни т�
     assert.equal(f.state.bookings.length, 5);
   });
 }
+
+
+for (const [extra, omitted] of [["снятием", "снятия"], ["укреплением", "укрепления"]]) {
+  test("подбор: условие короткого окна при единственном дополнении — без " + omitted, async () => {
+    const f = fixture();
+    f.state.shop.services[2].name = "Педикюр с покрытием и " + extra;
+    await f.say(start);
+    const text = await f.say(variant);
+    const condition = text.toLowerCase().indexOf("без " + omitted);
+    assert.ok(condition >= 0 && condition < text.indexOf("12:00"), text);
+    assert.match(text, /12:00.*Ирина.*14:30.*Анна/u);
+    assert.equal(f.state.bookings.length, 5);
+  });
+}
+
+test("подбор: без повторного условия, когда дополнение уже исключено в названии", async () => {
+  const f = fixture();
+  f.state.shop.services[1].name = "Педикюр с покрытием без снятия";
+  await f.say(start);
+  assert.equal((await f.say(variant)).match(/без снятия/giu)?.length, 1);
+});
+
+test("подбор: для общего окна не исключаем доступное дополнение", async () => {
+  const f = fixture();
+  await f.say(start);
+  await f.say(variant);
+  const text = await f.say("Послезавтра");
+  assert.doesNotMatch(text, /без снятия/iu);
+  assert.match(text, /13:00/);
+});
