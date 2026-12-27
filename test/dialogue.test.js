@@ -5,8 +5,8 @@ const { defaultState } = require("../bot/store");
 const { loadConfig } = require("../bot/config");
 const { final, toolUse } = require("./fakes");
 
-// Одинаковые ответы модели на обеих версиях. Проверяем, что увидит клиент,
-// что записано в журнале и остаётся ли открытым вопрос сотруднику.
+// Модель отдаёт фиксированные реплики. Проверяем преобразования и доставку,
+// переходы диалога и запись. Смысл свободного ответа оценивается отдельно.
 function fixture(transport = { chatId: 7, kind: "direct" }) {
   const state = defaultState();
   Object.assign(state.shop, { name: "Студия Облако", demo: false, demoBusy: false });
@@ -53,11 +53,23 @@ test("если входа не было, ограничение нужно по�
   assert.equal(c.state.bookings.length, 0);
 });
 
-test("отдельный вопрос о дне без повтора только что названной услуги", async () => {
-  const c = fixture();
-  const text = await c.say("Детские стрижки", answer("На какой день посмотреть время для детской стрижки?"));
-  assert.match(text, /какой день.+\?$/i);
-  assert.doesNotMatch(text, /стрижк|детск/iu);
+test("в отдельном вопросе о дне удаляется только повтор выбранной услуги", async () => {
+  for (const prefix of ["На какой день посмотреть", "На какую дату проверить"]) {
+    const c = fixture();
+    const text = await c.say("Детские стрижки", answer(prefix + " время для детской стрижки?"));
+    assert.equal(text, prefix + "?");
+    assert.equal(c.state.bookings.length, 0);
+  }
+});
+
+test("вопрос о дне без повтора услуги доставляется в исходной формулировке", async () => {
+  for (const question of ["На какую дату вам удобно?", "Когда хотите прийти?", "На какой день посмотреть?"]) {
+    const c = fixture();
+    assert.equal(await c.say("Детские стрижки", answer(question)), question);
+    assert.equal(c.calls.length, 1);
+    assert.equal(c.conv.status, "bot");
+    assert.equal(c.state.bookings.length, 0);
+  }
 });
 
 test("не теряем различия услуг или мастера в вопросе о дне", async () => {
@@ -75,6 +87,14 @@ test("обещание проверить без выдуманного поср
   assert.match(c.conv.handoff.question, /Нина/);
   assert.match(text, /уточним/iu);
   assert.doesNotMatch(text, /Нина|администратор|мастер/iu);
+});
+
+test("обещание без посредника доставляется без подмены текста, вопрос остаётся сотруднику", async () => {
+  const c = fixture();
+  const hold = "Проверим расписание и напишем вам.";
+  assert.equal(await c.say("У вас работает Нина?", answer("", hold)), hold);
+  assert.equal(c.conv.status, "waiting");
+  assert.match(c.conv.handoff.question, /Нина/);
 });
 
 test("подтверждение ожидания без ответа, нового вызова модели или второй карточки", async () => {

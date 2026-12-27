@@ -1,5 +1,5 @@
-// Измеряем распознавание коротких вопросов и границы быстрых ответов.
-// Для всей остальной переписки модель подменена наблюдаемым ответом.
+// Проверяем маршрутизацию, две стороны уточнения в готовых шаблонах
+// и передачу истории. На обычном пути у модели фиксированный ответ.
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const { generateReply } = require("../bot/assistant");
@@ -59,7 +59,7 @@ test("после уточнения о рейтинге мастера не за
   const { text } = await run([first]);
   const { calls } = await run([first, bot(text), client("Именно мастера")]);
   assert.match(calls[0].messages.at(-1).content, /Именно мастера/);
-  assert.match(calls[0].messages.at(-2).content, /рейтинг.*мастер/iu);
+  assert.equal(calls[0].messages.at(-2).content, text);
 });
 test("не теряет другие сообщения, черновик или переписку секретаря", async () => {
   const input = client("Есть женский мастер?");
@@ -74,7 +74,7 @@ test("после уточнения о женской стрижке испол�
   const { text } = await run([first]);
   const { calls } = await run([first, bot(text), client("Стрижка, сколько будет стоить?")]);
   assert.match(calls[0].messages.at(-1).content, /сколько будет стоить/);
-  assert.match(calls[0].messages.at(-2).content, /женск.*стрижк/iu);
+  assert.equal(calls[0].messages.at(-2).content, text);
 });
 test("при повторе того же вопроса передаёт историю модели", async () => {
   const first = client("Какие оценки?");
