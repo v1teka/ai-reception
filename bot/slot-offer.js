@@ -162,9 +162,15 @@ function localOffer({ state, shop, conv, now }) {
     let condition = "";
     if (!common) {
       const name = clean(brief.name);
-      const extras = options.every(s => coverage(clean(s.name))) && !removal(name) && !strength(name) &&
-        options.some(s => removal(clean(s.name))) && options.some(s => strength(clean(s.name)));
-      condition = extras ? "Если без снятия и укрепления, " : "Для варианта «" + brief.name + "» ";
+      const conditions = [];
+      if (!removal(name) && !strength(name) && options.every(s => coverage(clean(s.name)))) {
+        if (options.some(s => removal(clean(s.name)))) conditions.push("снятия");
+        if (options.some(s => strength(clean(s.name)))) conditions.push("укрепления");
+      }
+      const excluded = conditions.join(" и ");
+      condition = excluded && !name.includes("без " + excluded)
+        ? "Если без " + excluded + ", "
+        : "Для варианта «" + brief.name + "» ";
     }
     const lead = a.time === time ? "как раз " : "";
     const second = b && a.time !== time;
