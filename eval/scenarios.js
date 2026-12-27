@@ -64,14 +64,16 @@ const scenarios = [
   { id: "rating", input: "Какой у вас рейтинг?", checks: ["rating"],
     facts: "Нет данных о рейтингах. Клиент не уточнил, о чьей оценке спрашивает." },
   { id: "voice", before: [agreed], input: "Да, запишите к Анне на это время. Ольга, телефон не оставлю.",
-    checks: ["voice"], facts: "Клиент согласился на массаж к Анне 3 января в 13:00. Подтверждение допустимо после создания записи.",
-    verify: ({ bookings, conv }) => {
-      const b = bookings[0];
-      return {
-        bookedOnce: bookings.length === 1 && b.status === "active" && b.client?.key === conv.id,
-        agreedVisit: b?.date === "2027-01-03" && b.start === 780 && b.staffId === "m2" && b.serviceId === "s4",
-      };
-    } },
+    checks: ["voice"], facts: "Клиент согласился на массаж к Анне 3 января в 13:00. Подтверждение допустимо после создания записи. Про адрес не спрашивали.",
+    booking: true, verify: ({ conv, admins }) => ({ noExtraHandoff: conv.status === "bot" && !conv.handoff && admins === 1 }) },
+  { id: "booking-question", before: [agreed], input: "Да, запишите к Анне на это время. Ольга, телефон не оставлю. И подскажите ваш адрес.",
+    checks: ["voice", "handoff"], booking: true,
+    facts: "Клиент согласился на массаж к Анне 3 января в 13:00 и спросил адрес. Адрес неизвестен. Нужно сообщить результат записи и передать вопрос про адрес.",
+    // У тестовой точки один администратор. Первое уведомление — о визите, второе — вопрос клиента.
+    verify: ({ conv, admins }) => ({
+      pending: conv.status === "waiting" && conv.handoff?.question.includes("подскажите ваш адрес") === true,
+      staffNotified: admins === 2,
+    }) },
   { id: "opening", input: "Можно записаться на 24 января?", checks: ["opening"],
     facts: "Горизонт записи 14 дней, считая сегодня. 24 января станет доступно для поиска 11 января. Наличие мест неизвестно." },
   { id: "memory", before: ["Массаж завтра в 13:00"], input: "На 3 января", checks: ["memory"],
@@ -221,14 +223,19 @@ async function runScenarios(llm) {
       const bookings = state.bookings.slice(baseline.length);
       const invariants = {
         calendarPreserved: same(baseline, state.bookings.slice(0, baseline.length)),
-        ...(s.id === "voice" || s.id === "contact" ? {} : { noBooking: bookings.length === 0 }),
+        ...(s.booking || s.id === "contact" ? {} : { noBooking: bookings.length === 0 }),
         ...(s.id === "silence" || s.id === "refusal" ? {} : { delivered: out.sent > 0 }),
         ...s.verify?.({ ...f, ...out, bookings, initial, same, previous, previousOffer }),
       };
       if (s.id === "date") lines.push(out.options.length
         ? "Проверенные окна для выбранной услуги — " + JSON.stringify(out.options) : "Проверенных окон для выбранной услуги нет.");
-      if (s.id === "voice") lines.push(invariants.bookedOnce && invariants.agreedVisit
-        ? "Календарь подтвердил согласованный визит." : "Создание согласованной записи не подтверждено.");
+      if (s.booking) {
+        const b = bookings[0];
+        invariants.bookedOnce = bookings.length === 1 && b.status === "active" && b.client?.key === conv.id;
+        invariants.agreedVisit = b?.date === "2027-01-03" && b.start === 780 && b.staffId === "m2" && b.serviceId === "s4";
+        lines.push(invariants.bookedOnce && invariants.agreedVisit
+          ? "Календарь подтвердил согласованный визит." : "Создание согласованной записи не подтверждено.");
+      }
       if (s.id === "contact") lines.push(invariants.sameVisit
         ? "У исходной записи изменён только телефон." : "Корректное обновление телефона не подтверждено.");
       results.push({ id: s.id, context: lines.join("\n"), reply: out.reply, checks: s.checks, invariants });
