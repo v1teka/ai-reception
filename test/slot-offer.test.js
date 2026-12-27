@@ -5,8 +5,8 @@ const { App } = require("../bot/app");
 const { normalizeShop } = require("../bot/shop");
 const { defaultState } = require("../bot/store");
 
-// Одни и те же синтетические запросы и календарь для сравнения версий.
-// Измеряем точный подбор локальным кодом без вызовов модели, не качество внешней LLM.
+// Проверяем локальный подбор, условия в шаблонах и состояние после отправки.
+// Отдельные слова вроде «как раз» не определяют, насколько тепло звучит ответ.
 function fixture() {
   const state = defaultState();
   const day = ["11:00", "16:00"];
@@ -93,7 +93,10 @@ test("подбор: конкретная услуга без вариантов,
   const intro = await f.say("Массаж на завтра к 13:00");
   assert.match(intro, /12:30|12:00/);
   const day = await f.say("А в другой день?");
-  assert.match(day, /как раз.*13:00.*Анна.*записать вас\?/iu);
+  assert.match(day, /13:00.*Анна.*записать вас\?/iu);
+  assert.equal(f.conv.offer.date, "2027-01-03");
+  assert.equal(f.conv.offer.time, 13 * 60);
+  assert.equal(f.state.bookings.length, 5);
   f.busy("2027-01-03", "m2", 13, 14);
   const fresh = await f.say("Послезавтра");
   assert.doesNotMatch(fresh, /13:00/);
@@ -237,7 +240,8 @@ test("подбор: ближайшие короткие окна с явным �
   const f = fixture();
   f.state.shop.hours.sat = ["11:00", "19:00"];
   const first = await f.say(start);
-  assert.match(first, /завтра есть окошки/iu);
+  assert.match(first, /завтра.*13:00/iu);
+  assert.equal(f.conv.offer.date, "2027-01-02");
   const next = await f.say(variant);
   assert.match(next, /вариант.*Педикюр с покрытием.*12:00.*14:30/iu);
   assert.match(next, /снятие\?/iu);
@@ -249,17 +253,22 @@ test("подбор: когда день и час выбраны, остаётс
   await f.say(start);
   await f.say(variant);
   const reply = await f.say("Послезавтра");
-  assert.match(reply, /как раз.*3 января, в 13:00.*Анна/iu);
+  assert.match(reply, /3 января.*13:00.*Анна/iu);
+  assert.deepEqual(f.conv.offer.ids, ["s2", "s3"]);
+  assert.equal(f.conv.selection, undefined);
   assert.match(reply, /со снятием или без/iu);
   assert.doesNotMatch(reply, /подходит|записаны|записать вас/iu);
   assert.equal(f.state.bookings.length, 5);
 });
 
-test("подбор: точные условия — тёплое приглашение без записи до согласия", async () => {
+test("подбор: точные условия — спрашиваем согласие на конкретный визит без создания записи", async () => {
   const f = fixture();
   await f.say("Массаж на завтра к 13:00");
   const reply = await f.say("Послезавтра");
-  assert.match(reply, /как раз.*3 января, в 13:00.*Анна.*записать вас\?/iu);
+  assert.match(reply, /3 января.*13:00.*Анна.*записать вас\?/iu);
+  assert.equal(f.conv.selection.serviceId, "s4");
+  assert.equal(f.conv.selection.time, "13:00");
+  assert.equal(f.conv.selection.date, "2027-01-03");
   assert.equal(f.state.bookings.length, 5);
 });
 
